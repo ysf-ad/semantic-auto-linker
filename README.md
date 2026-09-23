@@ -79,6 +79,12 @@ Keep a sidebar open for contextual link suggestions with confidence, source type
 
 Semantic mode is enabled by default and local-first.
 
+Long notes are indexed as overlapping passages so a relevant section can be found beyond the introduction. Keyword and vector retrieval are combined by rank, while semantic thresholds use vector similarity rather than inflated keyword scores. Weak or ambiguous inline matches are omitted.
+
+Built-in-model matching also checks shortlisted passages with a local MiniLM cross-encoder. Its model files download from Hugging Face on first use; your note text is processed on your device, not sent to a hosted inference service. This additional relevance model is currently used with the built-in provider, not Ollama. First scans do more work; repeat scans reuse cached judgments. AI suggestions start unselected and require acceptance in review, including when their similarity score is high.
+
+After updating from a version that used **Local fallback (offline)**, run **Build semantic embeddings** once. Those older caches contain word hashes, not learned semantic embeddings. Model failures now report an error instead of silently substituting hashes. The first passage-based build processes more text and may take longer; subsequent builds reuse unchanged cached notes.
+
 Current provider support:
 - Built-in local model through Transformers.js
 - Ollama
@@ -140,6 +146,18 @@ Semantic regression tests:
 
 ```bash
 npm run test:semantic
+```
+
+Isolated retrieval regression tests (no model download or personal vault required):
+
+```bash
+npm run test:retrieval
+```
+
+Local relevance-model probes (downloads model files on first run):
+
+```bash
+npm run test:relevance
 ```
 
 Dev vault sync:

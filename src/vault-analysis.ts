@@ -85,6 +85,11 @@ export async function analyzeEntireVault(
 	const matchingContext = buildAnalysisMatchingContext(index, settings);
 	matchingContext.useNoteSemanticCandidates = settings.semanticMode && providerId !== "none";
 	if (settings.semanticMode && settings.enableSemanticSuggestions !== false && providerId !== "none") {
+		await emitProgress(onProgress, {
+			stage: "analyzing", current: 0, total: sources.length,
+			message: "Preparing semantic matching. The built-in relevance model may download on first use...",
+		});
+		await semanticIndex.prepareMatching();
 		const prewarmQueries = collectWholeVaultSemanticQueries(sources, settings);
 		if (prewarmQueries.length > 0) {
 			if (matchingContext.useNoteSemanticCandidates) {

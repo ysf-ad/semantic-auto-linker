@@ -70,6 +70,20 @@ export function buildContextSnippet(source: string, start: number, end: number, 
 	return `${prefix}${match}${suffix}`.trim();
 }
 
+export function buildSemanticContext(source: string, start: number, end: number, noteTitle = ""): string {
+	const lineStart = source.lastIndexOf("\n", start - 1) + 1;
+	const nextLine = source.indexOf("\n", end);
+	const lineEnd = nextLine < 0 ? source.length : nextLine;
+	const before = source.slice(Math.max(lineStart, start - 180), start);
+	const sentenceEnd = [...before.matchAll(/[.!?]\s+/g)].pop();
+	const left = sentenceEnd ? before.slice((sentenceEnd.index ?? 0) + sentenceEnd[0].length) : before;
+	const after = source.slice(end, Math.min(lineEnd, end + 180));
+	const boundary = after.search(/[.!?](?:\s|$)/);
+	const heading = [...source.slice(0, start).matchAll(/^#{1,6}\s+(.+)$/gm)].pop()?.[1] ?? "";
+	return [noteTitle.slice(0, 96), heading.slice(0, 96), `${left}${source.slice(start, end)}${boundary < 0 ? after : after.slice(0, boundary + 1)}`]
+		.filter(Boolean).join("\n").trim();
+}
+
 function normalizeToken(value: string): string {
 	const lower = value.toLowerCase().replace(/[’']/g, "");
 	const cleaned = lower.replace(/^[^a-z0-9+#]+|[^a-z0-9+#]+$/g, "");

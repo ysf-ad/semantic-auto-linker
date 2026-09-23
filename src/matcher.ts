@@ -1,5 +1,5 @@
 import type { AnalysisResult, LinkSuggestion, NoteRecord, Range, SemanticAutoLinkerSettings, SemanticQueryMatch } from "./types";
-import { buildContextSnippet, compactNormalizeText, indexTokens, normalizeText, tokenize } from "./text-utils";
+import { buildContextSnippet, buildSemanticContext, compactNormalizeText, indexTokens, normalizeText, tokenize } from "./text-utils";
 import { getProtectedRanges, overlapsRange } from "./protected-ranges";
 import { VaultIndex } from "./vault-index";
 import type { SemanticIndex } from "./semantic-index";
@@ -160,13 +160,14 @@ export async function analyzeNoteContent(
 				? getAcronymCandidatesForSpan(acronymCandidates, tokens, startIndex, endIndex)
 				: [];
 			const combinedMatches = matches.length > 0 ? matches : acronymMatches;
-			const match = combinedMatches.find((candidate) =>
+			const eligibleMatches = combinedMatches.filter((candidate) =>
 				candidate.note.path !== file.path
-				&& !usedTargets.has(candidate.note.path)
-				&& !usedTargets.has(candidate.note.linkTarget)
 				&& !isLowSignalExactCandidate(candidate, rawPhrase, file, settings),
 			);
-			if (!match) {
+			// Do not resolve an ambiguous label to whichever file was indexed first.
+			const uniqueTargets = new Set(eligibleMatches.map((candidate) => candidate.note.path));
+			const match = uniqueTargets.size === 1 ? eligibleMatches[0] : undefined;
+			if (!match || usedTargets.has(match.note.path) || usedTargets.has(match.note.linkTarget)) {
 				continue;
 			}
 
@@ -203,83 +204,40 @@ export async function analyzeNoteContent(
 		try {
 			const semanticSpans = buildSemanticSpanCandidates(tokens, analysisSource, occupied, protectedRanges, selectionStart, selectionEnd, semanticSingleWordHints, settings);
 			if (semanticSpans.length > 0) {
-				const documentMatches = matchingContext?.useNoteSemanticCandidates
-					? await semanticIndex.findRelatedNotesForPath(file.path, usedTargets, Math.max(settings.semanticTopK * 2, 12))
-					: matchingContext?.skipSemanticDocumentGate
-						? []
-						: await findDocumentSemanticMatches(semanticIndex, semanticSpans, analysisSource, settings, file.path);
-				const candidateLimit = matchingContext?.useNoteSemanticCandidates
-					? Math.max(settings.semanticTopK * 2, 12)
-					: Math.max(settings.semanticTopK, 6);
-				const candidateTargetPaths = new Set(
-					documentMatches
-						.filter((match) => !excludedTargetPaths.has(match.targetPath))
-						.filter((match) => matchingContext?.useNoteSemanticCandidates || match.score >= Math.max(settings.semanticDisplayThreshold, 0.42))
-						.slice(0, candidateLimit)
-						.map((match) => match.targetPath),
-				);
-				const spanBudget = matchingContext?.useNoteSemanticCandidates || candidateTargetPaths.size === 0 ? 6 : 4;
-				const spanQueries = semanticSpans
-					.slice(0, spanBudget)
-					.map((span) => span.normalized);
+				const spanBudget = 6;
 				const matchesByQuery = new Map<string, SemanticQueryMatch[]>();
-				await Promise.all(
-					spanQueries.map(async (query) => {
-						const mergedMatches = await semanticIndex.findHybridSimilarNotes(
-							query,
-							file.path,
-							settings.semanticTopK,
-							candidateTargetPaths.size > 0 ? candidateTargetPaths : undefined,
-						);
-						const shortlistedMatches = candidateTargetPaths.size > 0
-							? mergedMatches.filter((match) => candidateTargetPaths.has(match.targetPath))
-							: mergedMatches;
-						matchesByQuery.set(query, shortlistedMatches.length > 0 ? shortlistedMatches : mergedMatches);
-					}),
-				);
+				await Promise.all(semanticSpans.slice(0, spanBudget).map(async (span) => {
+					const matches = await semanticIndex.findHybridSimilarNotes(
+						span.normalized, file.path, settings.semanticTopK, undefined,
+						buildSemanticContext(source, span.start, span.end, file.title),
+					);
+					matchesByQuery.set(span.normalized, matches);
+				}));
 				const semanticCandidates: LinkSuggestion[] = [];
 				for (const span of semanticSpans.slice(0, spanBudget)) {
 					const matches = matchesByQuery.get(span.normalized) ?? [];
 					const rankedMatches = matches
-						.map((match) => ({
-							...match,
-							score: match.score + (candidateTargetPaths.has(match.targetPath) ? 0.08 : 0),
-						}))
 						.filter((match) =>
 							!excludedTargetPaths.has(match.targetPath)
-							&& match.score >= settings.semanticDisplayThreshold
+							&& match.score >= Math.max(0.5, settings.semanticDisplayThreshold)
 							&& normalizeText(span.text) !== normalizeText(match.targetTitle),
 						);
 					const best = rankedMatches[0];
 					if (!best) {
 						continue;
 					}
-					const chosen = rankedMatches.find((match, index) => {
-						if (!match) {
-							return false;
-						}
-						if (!usedTargets.has(match.targetPath) && !usedTargets.has(match.targetLink)) {
-							if (index === 0) {
-								return true;
-							}
-							return match.score >= 0.5 && best.score - match.score <= 0.03;
-						}
-						return false;
-					});
-					if (!chosen) {
+					const chosen = best;
+					if (usedTargets.has(chosen.targetPath) || usedTargets.has(chosen.targetLink)) {
 						continue;
 					}
-					const secondBest = rankedMatches.find((match) =>
+					// Rank fusion and semantic evidence must agree on a clear winner.
+					const isAmbiguous = rankedMatches.some((match) =>
 						match.targetPath !== chosen.targetPath
-						&& match.targetLink !== chosen.targetLink,
+						&& (chosen.relevanceScore !== undefined && match.relevanceScore !== undefined
+							? chosen.relevanceScore - match.relevanceScore < 1
+							: chosen.score - match.score < 0.035),
 					);
-					const isStrongSingleWordSpan = span.normalized.split(" ").length === 1 && isStrongSingleWordSemanticSpan(span.normalized, semanticSingleWordHints);
-					const isAmbiguous = Boolean(
-						secondBest
-						&& chosen.score < 0.62
-						&& chosen.score - secondBest.score < 0.035,
-					);
-					if (isAmbiguous && chosen.score < Math.max(settings.semanticDisplayThreshold, isStrongSingleWordSpan ? 0.48 : 0.56)) {
+					if (isAmbiguous) {
 						continue;
 					}
 
@@ -297,7 +255,7 @@ export async function analyzeNoteContent(
 						reason: "semantic",
 						confidence: Math.max(0, Math.min(0.96, chosen.score)),
 						context: buildContextSnippet(source, span.start, span.end),
-						accepted: chosen.score >= settings.semanticAcceptanceThreshold,
+						accepted: false,
 						matchType: "semantic",
 					});
 				}
@@ -306,13 +264,9 @@ export async function analyzeNoteContent(
 				consolidatedSemanticCandidates.sort((left, right) =>
 					right.confidence - left.confidence || (right.end - right.start) - (left.end - left.start) || left.start - right.start,
 				);
-				const semanticBudget = getSemanticSuggestionBudget(file.path, file.title);
 
 				for (const candidate of consolidatedSemanticCandidates) {
 					if (suggestions.length >= displaySuggestionLimit) {
-						break;
-					}
-					if (semanticBudget > 0 && suggestions.filter((suggestion) => suggestion.matchType === "semantic").length >= semanticBudget) {
 						break;
 					}
 					if (usedTargets.has(candidate.targetPath) || usedTargets.has(candidate.targetLink)) {
@@ -512,49 +466,6 @@ export function collectSemanticQueryCandidatesForSource(
 		.map((span) => span.normalized);
 }
 
-function buildDocumentSemanticQuery(
-	semanticSpans: SemanticSpanCandidate[],
-	source: string,
-	settings: SemanticAutoLinkerSettings,
-): string {
-	const joinedSpans = semanticSpans
-		.slice(0, 5)
-		.map((span) => span.text.trim())
-		.filter(Boolean)
-		.join(". ")
-		.trim();
-	if (joinedSpans) {
-		return joinedSpans;
-	}
-	const fallback = source.replace(/\s+/g, " ").trim();
-	return fallback.length <= settings.semanticSummaryLength
-		? fallback
-		: fallback.slice(0, settings.semanticSummaryLength).trim();
-}
-
-async function findDocumentSemanticMatches(
-	semanticIndex: SemanticIndex,
-	semanticSpans: SemanticSpanCandidate[],
-	source: string,
-	settings: SemanticAutoLinkerSettings,
-	currentPath: string,
-): Promise<SemanticQueryMatch[]> {
-	const documentQuery = buildDocumentSemanticQuery(semanticSpans, source, settings);
-	return documentQuery
-		? await semanticIndex.findHybridSimilarNotes(documentQuery, currentPath, Math.max(settings.semanticTopK, 6))
-		: [];
-}
-
-function getSemanticSuggestionBudget(path: string, title: string): number {
-	const normalized = normalizeText(`${path} ${title}`);
-	if (/\bbenchmark\b|\bprobe\b|\bfixture\b|\btemplate\b|\bguide\b/.test(normalized)) {
-		return 1;
-	}
-	if (/\bchallenge\b|\bplayground\b/.test(normalized)) {
-		return 2;
-	}
-	return Number.POSITIVE_INFINITY;
-}
 
 function buildCandidateMap(
 	index: VaultIndex,
@@ -689,28 +600,9 @@ function getImplicitAliases(note: NoteRecord): string[] {
 	return [firstToken];
 }
 
-const NON_NAME_TOKENS = new Set([
-	"analysis", "backends", "benchmark", "brief", "checklist", "concept", "concepts", "connections", "garden",
-	"graph", "inference", "knowledge", "learning", "management", "market", "models", "network", "networks",
-	"notes", "pages", "pca", "pkm", "positioning", "preview", "release", "review", "session", "workflow",
-]);
-
 function looksLikePersonRecord(note: NoteRecord): boolean {
-	if (/(^|\/)(people|person|contacts|team|staff|members?)\//i.test(note.path)) {
-		return true;
-	}
-	const parts = note.title.trim().split(/\s+/);
-	if (parts.length !== 2) {
-		return false;
-	}
-	const [firstPart, secondPart] = parts;
-	if (!firstPart || !secondPart) {
-		return false;
-	}
-	if (!/^[A-Z][a-z]+(?:['-][A-Z][a-z]+)?$/.test(firstPart) || !/^[A-Z][a-z]+(?:['-][A-Z][a-z]+)?$/.test(secondPart)) {
-		return false;
-	}
-	return parts.every((part) => !NON_NAME_TOKENS.has(part.toLowerCase()));
+	return /(^|\/)(people|person|contacts|team|staff|members?)\//i.test(note.path)
+		|| note.tags.some((tag) => /^(?:#)?(?:person|people|contact)$/i.test(tag));
 }
 
 function addCandidate(
@@ -748,7 +640,28 @@ function getAcronymCandidatesForSpan(
 	if (!acronym) {
 		return [];
 	}
-	return acronymCandidates.get(acronym) ?? [];
+	const words = tokens.slice(startIndex, endIndex + 1).map((token) => token.normalized).filter((word) => !STOP_WORDS.has(word));
+	return (acronymCandidates.get(acronym) ?? []).filter((candidate) => {
+		const expansion = tokenize(candidate.phrase).filter((word) => !STOP_WORDS.has(word));
+		return expansion.length === words.length && expansion.every((word, index) => isNearSpelling(word, words[index] ?? ""));
+	});
+}
+
+function isNearSpelling(left: string, right: string): boolean {
+	if (left === right) return true;
+	if (Math.min(left.length, right.length) < 5) return false;
+	const limit = Math.floor(Math.max(left.length, right.length) / 4);
+	if (Math.abs(left.length - right.length) > limit) return false;
+	let previous = Array.from({ length: right.length + 1 }, (_, index) => index);
+	for (let i = 1; i <= left.length; i++) {
+		const row = [i];
+		for (let j = 1; j <= right.length; j++) {
+			row[j] = Math.min((row[j - 1] ?? 0) + 1, (previous[j] ?? 0) + 1,
+				(previous[j - 1] ?? 0) + (left[i - 1] === right[j - 1] ? 0 : 1));
+		}
+		previous = row;
+	}
+	return (previous[right.length] ?? Infinity) <= limit;
 }
 
 function buildTokenAcronym(tokens: ReturnType<typeof indexTokens>, startIndex: number, endIndex: number): string | null {
@@ -922,6 +835,8 @@ function buildSemanticSpanCandidates(
 				continue;
 			}
 			const { text, normalized, tokenStartIndex, tokenEndIndex, start, end, standaloneLine } = trimmed;
+			// Dates and numeric IDs require literal matching, not semantic guessing.
+			if (!/\p{L}/u.test(text)) continue;
 			if (hasInternalStopWords(normalized) && tokenLength > 2) {
 				continue;
 			}
@@ -1026,7 +941,7 @@ function buildSemanticSingleWordHints(index: VaultIndex, currentPath: string, se
 
 function containsSentenceBoundary(source: string, start: number, end: number): boolean {
 	const window = source.slice(start, end);
-	return /[.!?,;\n]/.test(window);
+	return /[.!?,;\n|:*()[\]{}]/.test(window);
 }
 
 function trimSemanticSpan(

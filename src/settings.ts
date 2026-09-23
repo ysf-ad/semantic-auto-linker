@@ -461,7 +461,7 @@ export class SemanticAutoLinkerSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName("Semantic acceptance threshold")
-			.setDesc("Default confidence threshold used for pre-accepting semantic suggestions.")
+			.setDesc("Similarity threshold used when you explicitly accept semantic suggestions in review. New suggestions start unselected.")
 			.addSlider((slider) =>
 				slider
 					.setLimits(0.4, 0.9, 0.01)

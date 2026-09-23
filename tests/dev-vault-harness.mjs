@@ -3,22 +3,28 @@ import path from "node:path";
 import { createJiti } from "jiti";
 
 const jiti = createJiti(import.meta.url);
+const sourceRoot = process.env.RETRIEVAL_BASELINE_DIR ? path.resolve(process.env.RETRIEVAL_BASELINE_DIR, "src") : path.resolve("src");
 
-const { analyzeNoteContent } = await jiti.import("../src/matcher.ts");
-const { analyzeEntireVault } = await jiti.import("../src/vault-analysis.ts");
-const { SemanticIndex } = await jiti.import("../src/semantic-index.ts");
-const { SemanticProviderRegistry } = await jiti.import("../src/semantic-provider.ts");
+const { analyzeNoteContent } = await jiti.import(path.join(sourceRoot, "matcher.ts"));
+const { analyzeEntireVault } = await jiti.import(path.join(sourceRoot, "vault-analysis.ts"));
+const { SemanticIndex } = await jiti.import(path.join(sourceRoot, "semantic-index.ts"));
+const { SemanticProviderRegistry } = await jiti.import(path.join(sourceRoot, "semantic-provider.ts"));
+const { isGeneratedDrawingMarkdown } = await jiti.import("../src/vault-index.ts");
 const { normalizePathToLink, normalizeText, tokenize, uniqueStrings } = await jiti.import("../src/text-utils.ts");
 
-export async function createDevVaultHarness() {
-	const rootDir = path.resolve("dev-vault");
+export async function createDevVaultHarness(options = {}) {
+	const rootDir = path.resolve(options.vault ?? "dev-vault");
 	const pluginDataPath = path.join(rootDir, ".obsidian", "plugins", "semantic-auto-linker", "data.json");
 	const pluginData = await readPluginData(pluginDataPath);
 	const settings = {
 		...defaultSettings(),
 		...(pluginData.settings ?? {}),
+		...(options.settings ?? {}),
 	};
-	const markdownEntries = await collectMarkdownEntries(rootDir);
+	const markdownEntries = (await collectMarkdownEntries(rootDir)).filter((entry) =>
+		!settings.excludedFiles.includes(entry.relativePath)
+		&& !settings.excludedFolders.some((folder) => entry.relativePath.startsWith(`${folder.replace(/\/$/, "")}/`)),
+	);
 	const recordMap = new Map(markdownEntries.map((entry) => [entry.relativePath, entry.record]));
 	const vaultIndex = {
 		getAll() {
@@ -36,20 +42,27 @@ export async function createDevVaultHarness() {
 		},
 	};
 
+	const semanticCache = options.cache ?? pluginData.semanticCache ?? {};
 	const semanticIndex = new SemanticIndex(
 		app,
 		vaultIndex,
 		new SemanticProviderRegistry(),
 		settings,
-		pluginData.semanticCache ?? {},
+		semanticCache,
 	);
-	await semanticIndex.rebuild();
+	if (options.hydrateOnly) {
+		await semanticIndex.hydrateFromCache();
+	} else {
+		await semanticIndex.rebuild(options.onProgress);
+	}
 
 	return {
 		rootDir,
 		settings,
 		recordMap,
 		semanticIndex,
+		semanticCache,
+		vaultIndex,
 		async readNote(relativePath) {
 			const entry = markdownEntries.find((item) => item.relativePath === relativePath);
 			if (!entry) {
@@ -97,6 +110,7 @@ async function collectMarkdownEntries(rootDir) {
 	for (const fullPath of markdownFiles) {
 		const relativePath = toVaultPath(path.relative(rootDir, fullPath));
 		const source = await fs.readFile(fullPath, "utf8");
+		if (isGeneratedDrawingMarkdown(relativePath) || /^---\r?\n[\s\S]*?\bexcalidraw-plugin:/i.test(source)) continue;
 		const frontmatter = parseFrontmatter(source);
 		const stat = await fs.stat(fullPath);
 		const title = path.basename(fullPath, ".md");
@@ -109,6 +123,7 @@ async function collectMarkdownEntries(rootDir) {
 			extension: "md",
 			stat: {
 				mtime: stat.mtimeMs,
+				size: stat.size,
 			},
 		};
 		entries.push({
@@ -135,6 +150,7 @@ async function walk(rootDir) {
 	const entries = await fs.readdir(rootDir, { withFileTypes: true });
 	const files = [];
 	for (const entry of entries) {
+		if (entry.name.startsWith(".")) continue;
 		const fullPath = path.join(rootDir, entry.name);
 		if (entry.isDirectory()) {
 			files.push(...await walk(fullPath));

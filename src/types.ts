@@ -168,6 +168,7 @@ export interface SemanticCacheEntry {
 	sourceText: string;
 	summary: string;
 	embedding: number[];
+	passages?: Array<{ text: string; embedding: number[] }>;
 	updatedAt: number;
 }
 
@@ -182,6 +183,7 @@ export interface SemanticNoteRecord {
 	providerId: string | null;
 	modelId: string | null;
 	embedding: number[] | null;
+	passages?: Array<{ text: string; embedding: number[] }>;
 }
 
 export interface SemanticProjectionPoint {
@@ -203,6 +205,8 @@ export interface SemanticQueryMatch {
 	targetTitle: string;
 	targetLink: string;
 	score: number;
+	// Uncalibrated cross-encoder logit, separate from cosine similarity.
+	relevanceScore?: number;
 }
 
 export interface SemanticIndexStatus {

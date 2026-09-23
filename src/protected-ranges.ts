@@ -1,4 +1,5 @@
 import type { Range } from "./types";
+import { getHtmlTagRanges, getNonContentHtmlRanges } from "./non-content";
 
 const FENCED_BLOCK_REGEX = /^(```|~~~).*$/gm;
 const INLINE_CODE_REGEX = /(`+)([^`]*?)\1/g;
@@ -20,6 +21,11 @@ export function getProtectedRanges(source: string, skipHeadings: boolean): Range
 	pushRegexRanges(source, INLINE_CODE_REGEX, ranges);
 	pushRegexRanges(source, WIKILINK_REGEX, ranges);
 	pushRegexRanges(source, MARKDOWN_LINK_REGEX, ranges);
+	pushRegexRanges(source, /(?:https?:\/\/|www\.)[^\s<>]+/gi, ranges);
+	pushRegexRanges(source, /%%[\s\S]*?(?:%%|$)/g, ranges);
+	pushRegexRanges(source, /<!--[\s\S]*?(?:-->|$)/g, ranges);
+	ranges.push(...getNonContentHtmlRanges(source));
+	ranges.push(...getHtmlTagRanges(source));
 
 	if (skipHeadings) {
 		ranges.push(...getHeadingRanges(source));

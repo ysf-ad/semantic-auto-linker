@@ -1,8 +1,9 @@
 import { requestUrl } from "obsidian";
 import type { SemanticAutoLinkerSettings, SemanticProviderModel } from "./types";
+import { LocalRelevanceReranker, type RelevancePair } from "./relevance-reranker";
 
 const TRANSFORMERS_IMPORT_TIMEOUT_MS = 20_000;
-const TRANSFORMERS_MODEL_LOAD_TIMEOUT_MS = 45_000;
+const TRANSFORMERS_MODEL_LOAD_TIMEOUT_MS = 180_000;
 const TRANSFORMERS_INFERENCE_TIMEOUT_MS = 30_000;
 
 export interface SemanticProviderAvailability {
@@ -18,6 +19,7 @@ export interface SemanticProvider {
 	listModels?(settings: SemanticAutoLinkerSettings): Promise<SemanticProviderModel[]>;
 	embed(text: string, settings: SemanticAutoLinkerSettings): Promise<number[]>;
 	embedBatch?(texts: string[], settings: SemanticAutoLinkerSettings): Promise<number[][]>;
+	rerank?(pairs: RelevancePair[]): Promise<number[]>;
 }
 
 class DisabledSemanticProvider implements SemanticProvider {
@@ -42,7 +44,7 @@ class DisabledSemanticProvider implements SemanticProvider {
 
 class LocalFallbackSemanticProvider implements SemanticProvider {
 	readonly id = "local-fallback";
-	readonly label = "Local fallback (offline)";
+	readonly label = "Legacy word hashing (not AI)";
 
 	getModelId(_settings: SemanticAutoLinkerSettings): string {
 		return "local-fallback:hash-384:v1";
@@ -77,7 +79,7 @@ class OllamaSemanticProvider implements SemanticProvider {
 	getModelId(settings: SemanticAutoLinkerSettings): string {
 		const baseUrl = normalizeBaseUrl(settings.semanticOllamaBaseUrl);
 		const model = settings.semanticOllamaModel.trim() || "unconfigured";
-		return `ollama:${baseUrl}:${model}`;
+		return `ollama:${baseUrl}:${model}:retrieval-v3`;
 	}
 
 	async checkAvailability(settings: SemanticAutoLinkerSettings): Promise<SemanticProviderAvailability> {
@@ -180,9 +182,14 @@ class TransformersSemanticProvider implements SemanticProvider {
 	readonly label = "Local model (built-in)";
 	private extractorByModel = new Map<string, Promise<TransformersExtractor>>();
 	private inferenceQueue: Promise<void> = Promise.resolve();
+	private relevance = new LocalRelevanceReranker();
+
+	rerank(pairs: RelevancePair[]): Promise<number[]> {
+		return this.runQueued(() => this.relevance.score(pairs));
+	}
 
 	getModelId(settings: SemanticAutoLinkerSettings): string {
-		return `transformers:${getTransformersModel(settings)}`;
+		return `transformers:${getTransformersModel(settings)}:retrieval-v3`;
 	}
 
 	checkAvailability(settings: SemanticAutoLinkerSettings): Promise<SemanticProviderAvailability> {
@@ -223,7 +230,7 @@ class TransformersSemanticProvider implements SemanticProvider {
 					normalize: true,
 				}),
 				TRANSFORMERS_INFERENCE_TIMEOUT_MS,
-				"Local embedding inference timed out. Falling back to offline embeddings.",
+				"Local embedding inference timed out. Try the CPU device setting or a smaller model.",
 			);
 			return tensorOutputToVectors(output, texts.length);
 		});
@@ -271,7 +278,7 @@ export class SemanticProviderRegistry {
 	}
 
 	getAll(): SemanticProvider[] {
-		return [...this.providers];
+		return this.providers.filter((provider) => provider.id !== "local-fallback");
 	}
 
 	getById(id: string): SemanticProvider {
@@ -291,19 +298,33 @@ async function loadTransformersExtractor(model: string, configuredDevice: Transf
 	const transformers = await withTimeout(
 		import("@huggingface/transformers"),
 		TRANSFORMERS_IMPORT_TIMEOUT_MS,
-		"Local embedding runtime did not load in time. Falling back to offline embeddings.",
+		"Local embedding runtime did not load in time. Please retry building embeddings.",
 	);
 	const preferredDevices = getPreferredTransformersDevices(configuredDevice);
 	let fallbackError: unknown = null;
 	for (const device of preferredDevices) {
 		try {
+			if (model.toLowerCase().includes("embeddinggemma")) {
+				const runtimeDevice = device === "cpu" && typeof window !== "undefined" ? "wasm" : device;
+				const [tokenizer, encoder] = await withTimeout(Promise.all([
+					transformers.AutoTokenizer.from_pretrained(model),
+					transformers.AutoModel.from_pretrained(model, { dtype: "q8", device: runtimeDevice }),
+				]), TRANSFORMERS_MODEL_LOAD_TIMEOUT_MS, "EmbeddingGemma model download timed out. Please retry.");
+				return async (input) => {
+					const outputs: unknown = await encoder(tokenizer(input, { padding: true, truncation: true }));
+					if (!outputs || typeof outputs !== "object" || !("sentence_embedding" in outputs)) {
+						throw new Error("EmbeddingGemma did not return its sentence embedding output.");
+					}
+					return outputs.sentence_embedding;
+				};
+			}
 			const extractor = await withTimeout(
 				transformers.pipeline("feature-extraction", model, {
-					quantized: true,
-					device,
+					dtype: "q8",
+					device: device === "cpu" && typeof window !== "undefined" ? "wasm" : device,
 				} as object),
 				TRANSFORMERS_MODEL_LOAD_TIMEOUT_MS,
-				`Local embedding model "${model}" did not load in time on ${device}. Falling back to offline embeddings.`,
+				`Local embedding model "${model}" did not load in time on ${device}. Check the model download and retry.`,
 			);
 			return extractor as TransformersExtractor;
 		} catch (error) {

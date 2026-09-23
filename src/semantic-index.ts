@@ -13,7 +13,11 @@ import type {
 } from "./types";
 import { SemanticProviderAvailability, SemanticProviderRegistry } from "./semantic-provider";
 import { VaultIndex } from "./vault-index";
-import { compactNormalizeText, normalizeText, tokenize } from "./text-utils";
+import { normalizeText } from "./text-utils";
+import { hasExplicitLabel, LexicalRetrieval, reciprocalRankFusion } from "./retrieval-ranking";
+import { formatEmbeddingInput } from "./embedding-input";
+import { type EmbeddedPassage, meanEmbedding, splitEmbeddingPassages } from "./embedding-passages";
+import { removeNonContentHtml } from "./non-content";
 
 const FRONTMATTER_REGEX = /^---[\s\S]*?\r?\n---\r?\n?/;
 const FENCED_BLOCK_REGEX = /```[\s\S]*?```|~~~[\s\S]*?~~~/g;
@@ -23,27 +27,6 @@ const MARKDOWN_LINK_REGEX = /!?\[([^[\]]+)]\([^)]+\)/g;
 const HEADING_REGEX = /^\s{0,3}#{1,6}\s+/gm;
 const DEFAULT_EMBEDDING_BATCH_SIZE = 8;
 const SEMANTIC_READ_TIMEOUT_MS = 1_500;
-const FALLBACK_GENERIC_TARGET_TERMS = [
-	"file",
-	"note",
-	"page",
-	"document",
-	"item",
-	"thing",
-	"question",
-	"answer",
-	"look",
-	"text",
-	"textbook",
-	"texbook",
-	"lecture",
-	"template",
-	"source",
-	"reference",
-	"index",
-	"map",
-	"list",
-];
 const FALLBACK_STRUCTURAL_TARGET_PATTERNS = [
 	"_Index*",
 	"Index_*",
@@ -56,24 +39,6 @@ const FALLBACK_STRUCTURAL_TARGET_PATTERNS = [
 	"templates/*",
 ];
 
-interface SemanticRecordSearchMetadata {
-	normalizedTitle: string;
-	normalizedAliases: string[];
-	titleTerms: Set<string>;
-	aliasTerms: Set<string>;
-	tagTerms: Set<string>;
-	summaryTerms: Set<string>;
-	summaryCounts: Map<string, number>;
-	titleAcronym: string | null;
-	aliasAcronyms: string[];
-	normalizedTitleCompact: string;
-	normalizedAliasesCompact: string[];
-	compactPhrases: string[];
-	canonicalBoost: number;
-	targetPenalty: number;
-}
-
-const recordSearchMetadataCache = new WeakMap<SemanticNoteRecord, SemanticRecordSearchMetadata>();
 
 export class SemanticIndex {
 	private app: App;
@@ -82,16 +47,17 @@ export class SemanticIndex {
 	private settings: SemanticAutoLinkerSettings;
 	private cache: Record<string, SemanticCacheEntry>;
 	private records = new Map<string, SemanticNoteRecord>();
+	private lexicalIndex = new LexicalRetrieval();
 	private lastBuiltAt: number | null = null;
 	private lastProviderAvailability: SemanticProviderAvailability | null = null;
 	private queryVectorCache = new Map<string, number[]>();
 	private queryResultCache = new Map<string, SemanticQueryMatch[]>();
 	private sparseResultCache = new Map<string, SemanticQueryMatch[]>();
+	private relevanceCache = new Map<string, number>();
 	private annIndex: HNSW | null = null;
 	private annPathById = new Map<number, string>();
 	private searchableRecords: Array<{ record: SemanticNoteRecord; embedding: number[] }> = [];
 	private searchableRecordByPath = new Map<string, { record: SemanticNoteRecord; embedding: number[] }>();
-	private activeProviderId: string | null = null;
 
 	constructor(
 		app: App,
@@ -108,9 +74,7 @@ export class SemanticIndex {
 	}
 
 	updateSettings(settings: SemanticAutoLinkerSettings): void {
-		if (settings.semanticProviderId !== this.settings.semanticProviderId) {
-			this.activeProviderId = null;
-		}
+		this.lastProviderAvailability = null;
 		this.settings = settings;
 	}
 
@@ -136,6 +100,7 @@ export class SemanticIndex {
 				providerId: cacheIsUsable ? cached.providerId : null,
 				modelId: cacheIsUsable ? cached.modelId : null,
 				embedding: cacheIsUsable ? cached.embedding : null,
+				passages: cacheIsUsable ? cached.passages : undefined,
 			};
 			if (cacheIsUsable) {
 				latestCacheUpdate = Math.max(latestCacheUpdate ?? 0, cached.updatedAt);
@@ -144,25 +109,20 @@ export class SemanticIndex {
 		}
 
 		this.records = nextRecords;
-		this.activeProviderId = this.pickActiveProviderId(nextRecords, this.settings.semanticProviderId) ?? null;
 		this.lastBuiltAt = latestCacheUpdate;
-		this.lastProviderAvailability = this.activeProviderId
+		this.lastProviderAvailability = nextRecords.size > 0
 			? { available: true, reason: null }
 			: this.lastProviderAvailability;
 		this.queryVectorCache.clear();
 		this.queryResultCache.clear();
 		this.sparseResultCache.clear();
-		if (this.activeProviderId) {
-			await this.rebuildApproximateIndex(this.activeProviderId);
-		} else {
-			this.annIndex = null;
-			this.annPathById.clear();
-			this.searchableRecords = [];
-		}
+		await this.rebuildApproximateIndex(this.settings.semanticProviderId);
 	}
 
 	invalidateFile(path: string): void {
 		this.records.delete(path);
+		this.lexicalIndex.remove(path);
+		this.searchableRecords = this.searchableRecords.filter((entry) => entry.record.path !== path);
 		this.queryResultCache.clear();
 		this.sparseResultCache.clear();
 		this.searchableRecordByPath.delete(path);
@@ -180,10 +140,10 @@ export class SemanticIndex {
 			return false;
 		}
 
-		const summary = summarizeNote(source, this.settings.semanticSummaryLength);
-		const sourceText = buildSemanticSourceText(note, summary);
+		const summary = summarizeNote(source, Math.max(1200, this.settings.semanticSummaryLength));
+		const sourceText = buildSemanticSourceText(note, summarizeNote(source, Number.MAX_SAFE_INTEGER));
 		const modelId = provider.getModelId(this.settings);
-		const vectors = await this.embedBatchWithFallback(provider, modelId, [sourceText]);
+		const vectors = await this.embedDocuments(provider, modelId, [sourceText]);
 		const vector = vectors?.embeddings[0];
 		if (!vectors || !vector) {
 			return false;
@@ -201,6 +161,7 @@ export class SemanticIndex {
 			providerId: activeProvider.id,
 			modelId: activeModelId,
 			embedding: vector,
+			passages: vectors.passages[0],
 		};
 
 		this.records.set(note.path, nextRecord);
@@ -216,25 +177,23 @@ export class SemanticIndex {
 			sourceText,
 			summary,
 			embedding: vector,
+			passages: vectors.passages[0],
 			updatedAt: Date.now(),
 		};
-		this.activeProviderId = activeProvider.id;
 		await this.rebuildApproximateIndex(activeProvider.id);
 
 		return true;
 	}
 
 	removeFile(path: string): void {
-		this.records.delete(path);
+		this.invalidateFile(path);
 		delete this.cache[path];
-		this.queryResultCache.clear();
-		this.sparseResultCache.clear();
-		this.searchableRecordByPath.delete(path);
 	}
 
 	clearCache(): void {
 		this.cache = {};
 		this.records.clear();
+		this.lexicalIndex.rebuild([]);
 		this.lastBuiltAt = null;
 		this.lastProviderAvailability = null;
 		this.queryVectorCache.clear();
@@ -272,8 +231,8 @@ export class SemanticIndex {
 			const cached = this.cache[note.path];
 			const cachedIsReusable = providerAvailable && cached && isCacheMetadataFresh(cached, note.file.stat.mtime, provider.id, modelId);
 			const source = cachedIsReusable ? null : await this.readFileForSemanticIndex(note.file);
-			const summary = cachedIsReusable ? cached.summary : summarizeNote(source ?? "", this.settings.semanticSummaryLength);
-			const sourceText = cachedIsReusable ? cached.sourceText : buildSemanticSourceText(note, summary);
+			const summary = cachedIsReusable ? cached.summary : summarizeNote(source ?? "", Math.max(1200, this.settings.semanticSummaryLength));
+			const sourceText = cachedIsReusable ? cached.sourceText : buildSemanticSourceText(note, summarizeNote(source ?? "", Number.MAX_SAFE_INTEGER));
 
 			const record: SemanticNoteRecord = {
 				path: note.path,
@@ -292,10 +251,12 @@ export class SemanticIndex {
 				record.providerId = cached.providerId;
 				record.modelId = cached.modelId;
 				record.embedding = cached.embedding;
+				record.passages = cached.passages;
 			} else if (providerAvailable && cached && isCacheFresh(cached, note.file.stat.mtime, provider.id, modelId, sourceText)) {
 				record.providerId = cached.providerId;
 				record.modelId = cached.modelId;
 				record.embedding = cached.embedding;
+				record.passages = cached.passages;
 			} else if (providerAvailable) {
 				notesToEmbed.push({ note, record });
 			}
@@ -325,7 +286,7 @@ export class SemanticIndex {
 					message: `Generating embeddings (${embeddedCount}/${notesToEmbed.length})`,
 				});
 				const texts = batch.map((item) => item.record.sourceText);
-				const vectors = await this.embedBatchWithFallback(activeProvider, activeModelId, texts);
+				const vectors = await this.embedDocuments(activeProvider, activeModelId, texts);
 				if (!vectors) {
 					effectiveAvailability = this.lastProviderAvailability ?? {
 						available: false,
@@ -345,6 +306,7 @@ export class SemanticIndex {
 					target.record.providerId = activeProvider.id;
 					target.record.modelId = activeModelId;
 					target.record.embedding = vector;
+					target.record.passages = vectors.passages[index];
 					this.cache[target.note.path] = {
 						path: target.note.path,
 						providerId: activeProvider.id,
@@ -353,6 +315,7 @@ export class SemanticIndex {
 						sourceText: target.record.sourceText,
 						summary: target.record.summary,
 						embedding: vector,
+						passages: vectors.passages[index],
 						updatedAt: Date.now(),
 					};
 				});
@@ -376,12 +339,11 @@ export class SemanticIndex {
 
 		this.records = nextRecords;
 		this.lastBuiltAt = Date.now();
-		this.activeProviderId = this.pickActiveProviderId(nextRecords, provider.id) ?? provider.id;
 		this.lastProviderAvailability = effectiveAvailability;
 		this.queryVectorCache.clear();
 		this.queryResultCache.clear();
 		this.sparseResultCache.clear();
-		await this.rebuildApproximateIndex(this.activeProviderId);
+		await this.rebuildApproximateIndex(provider.id);
 		await notifyProgress(onProgress, {
 			stage: "complete",
 			current: effectiveAvailability.available ? notes.length : 0,
@@ -396,9 +358,11 @@ export class SemanticIndex {
 	getStatus(): SemanticIndexStatus {
 		const provider = this.getActiveProvider();
 		const records = [...this.records.values()];
-		const cachedRecords = records.filter((record) => record.embedding && record.providerId === provider.id);
+		const cachedRecords = records.filter((record) => record.embedding && record.providerId === provider.id && record.modelId === provider.getModelId(this.settings));
 		const vectorDimensions = cachedRecords[0]?.embedding?.length ?? null;
-		const availability = this.settings.semanticMode
+		const availability = provider.id === "local-fallback" || (cachedRecords.length === 0 && records.some((record) => record.providerId === "local-fallback"))
+			? { available: false, reason: "This cache contains legacy word hashes, not AI embeddings. Build embeddings to use the selected model." }
+			: this.settings.semanticMode
 			? this.lastProviderAvailability ?? {
 				available: false,
 				reason: "Semantic index has not been built yet.",
@@ -431,7 +395,8 @@ export class SemanticIndex {
 			return [];
 		}
 
-		const provider = this.registry.getById(this.settings.semanticProviderId);
+		const provider = this.getActiveProvider();
+		if (provider.id === "local-fallback") return [];
 		const availability = this.lastProviderAvailability?.available
 			? this.lastProviderAvailability
 			: await provider.checkAvailability(this.settings);
@@ -443,16 +408,22 @@ export class SemanticIndex {
 
 		const providerId = provider.id;
 		const modelId = provider.getModelId(this.settings);
-		const queryVector = current.embedding
-			?? await this.getOrCreateQueryVector(provider, providerId, modelId, current.sourceText);
+		const queryVector = current.providerId === providerId && current.modelId === modelId
+			? current.embedding
+			: null;
 		if (!queryVector) {
 			return [];
 		}
 
-		const matches = this.searchRelatedRecords(current.title, queryVector, currentPath, linkedTargets, providerId, limit);
+		const matches = this.searchRelatedRecords(current.title, queryVector, currentPath, linkedTargets, providerId, Math.max(6, limit))
+			.filter(match => match.score >= Math.max(0.45, this.settings.semanticDisplayThreshold));
+		const relevant = provider.rerank
+			? await this.rerankCandidates(`${current.title}\n${current.summary.slice(0, 350)}`, undefined, queryVector, matches, limit)
+			: matches;
 
-		return matches
+		return relevant
 			.slice(0, limit)
+			.filter((match) => match.score >= Math.max(0.45, this.settings.semanticDisplayThreshold))
 			.map((match) => ({
 				targetPath: match.targetPath,
 				targetTitle: match.targetTitle,
@@ -460,7 +431,7 @@ export class SemanticIndex {
 				reason: "semantic nearest neighbor",
 				score: Number(match.score.toFixed(3)),
 				previewText: this.records.get(match.targetPath)?.summary ?? "",
-				accepted: match.score >= 0.58,
+				accepted: false,
 				matchType: "semantic" as const,
 			}));
 	}
@@ -470,6 +441,7 @@ export class SemanticIndex {
 		scope: "notes" | "concepts" = "notes",
 	): Promise<SemanticProjectionPoint[]> {
 		const provider = this.getActiveProvider();
+		if (provider.id === "local-fallback") return [];
 		const availability = this.lastProviderAvailability?.available
 			? this.lastProviderAvailability
 			: await provider.checkAvailability(this.settings);
@@ -484,7 +456,7 @@ export class SemanticIndex {
 		const projectable = scope === "concepts"
 			? await this.buildConceptProjectionRecords(provider, providerId, modelId)
 			: [...this.records.values()]
-				.filter((record) => record.embedding && record.embedding.length > 0)
+				.filter((record) => record.embedding && record.embedding.length > 0 && record.providerId === providerId && record.modelId === modelId)
 				.map((record) => ({
 					id: record.path,
 					path: record.path,
@@ -536,6 +508,10 @@ export class SemanticIndex {
 		if (this.searchableRecords.length === 0) {
 			return result;
 		}
+		if (this.searchableRecords[0]?.record.modelId !== modelId || this.searchableRecords[0]?.record.providerId !== providerId) {
+			await this.rebuildApproximateIndex(providerId);
+			if (this.searchableRecords.length === 0) return result;
+		}
 		await this.populateQueryVectors(provider, providerId, modelId, trimmedQueries);
 		const scopedRecords = allowedTargetPaths && allowedTargetPaths.size > 0 && allowedTargetPaths.size <= 128
 			? Array.from(allowedTargetPaths)
@@ -575,42 +551,116 @@ export class SemanticIndex {
 		return result;
 	}
 
-	async findHybridSimilarNotes(query: string, currentPath: string, limit: number, allowedTargetPaths?: Set<string>): Promise<SemanticQueryMatch[]> {
+	async findHybridSimilarNotes(query: string, currentPath: string, limit: number, allowedTargetPaths?: Set<string>, context?: string): Promise<SemanticQueryMatch[]> {
 		const normalizedQuery = query.trim();
 		if (!this.settings.semanticMode || !normalizedQuery) {
 			return [];
 		}
 
-		const baseLimit = Math.max(limit, 8);
-		const expandedLimit = getExpandedHybridLimit(baseLimit);
-		const denseMatchesByQuery = await this.findSimilarNotes([normalizedQuery], currentPath, baseLimit, allowedTargetPaths);
-		const denseMatches = denseMatchesByQuery.get(normalizedQuery) ?? [];
-		const sparseMatches = this.searchSparse(normalizedQuery, expandedLimit, allowedTargetPaths);
-
-		const merged = new Map<string, SemanticQueryMatch>();
-		for (const match of sparseMatches) {
-			if (match.targetPath === currentPath || this.isExcludedTarget(match.targetPath)) {
-				continue;
+		// Hash collisions and keyword counts cannot establish semantic equivalence.
+		if (this.getActiveProvider().id === "local-fallback") return [];
+		const expandedLimit = getExpandedHybridLimit(Math.max(limit, 8));
+		const denseByQuery = await this.findSimilarNotes([normalizedQuery], currentPath, expandedLimit, allowedTargetPaths);
+		const dense = denseByQuery.get(normalizedQuery) ?? [];
+		const sparse = this.searchSparse(normalizedQuery, expandedLimit, allowedTargetPaths)
+			.filter((match) => match.targetPath !== currentPath);
+		const ranks = reciprocalRankFusion([
+			dense.map((match) => match.targetPath),
+			sparse.map((match) => match.targetPath),
+		]);
+		// Lexical retrieval may recover a candidate outside the ANN shortlist.
+		// Score it in the same vector space before applying semantic thresholds.
+		const provider = this.getActiveProvider();
+		const vector = this.queryVectorCache.get(buildQueryVectorCacheKey(provider.id, provider.getModelId(this.settings), normalizedQuery));
+		if (!vector) return [];
+		const candidates = new Map(dense.map((match) => [match.targetPath, match]));
+		for (const match of sparse) {
+			const entry = this.searchableRecordByPath.get(match.targetPath);
+			if (entry && !candidates.has(match.targetPath)) {
+				candidates.set(match.targetPath, { ...match, score: scoreSemanticMatch(normalizedQuery, entry.record, vector, entry.embedding) });
 			}
-			merged.set(match.targetPath, { ...match });
 		}
-		for (const match of denseMatches) {
-			if (match.targetPath === currentPath || this.isExcludedTarget(match.targetPath)) {
-				continue;
-			}
-			const current = merged.get(match.targetPath);
-			if (!current) {
-				merged.set(match.targetPath, { ...match });
-				continue;
-			}
-			current.score = Math.max(current.score, match.score) + 0.04;
-			merged.set(match.targetPath, current);
+		const eligible = [...candidates.values()].filter((match) => {
+			const record = this.records.get(match.targetPath);
+			return record && !shouldSkipStructuralSemanticTarget(record, this.settings)
+				&& (!context || [...normalizedQuery.matchAll(/[\p{L}\p{N}]+(?:[-_.][\p{L}\p{N}]+)*/gu)]
+					.filter(([token]) => /\d{4,}/.test(token)).every(([id]) => [record.title, ...record.aliases].some(label => label.includes(id))))
+				&& Number.isFinite(match.score)
+				&& (hasExplicitLabel(normalizedQuery, record) || match.score >= Math.max(context ? 0.5 : 0.45, this.settings.semanticDisplayThreshold));
+		});
+		if (eligible.length === 0) return [];
+		let contextVector: number[] | undefined;
+		if (context) {
+			const cleanContext = summarizeNote(context, 500);
+			await this.populateQueryVectors(provider, provider.id, provider.getModelId(this.settings), [cleanContext]);
+			contextVector = this.queryVectorCache.get(buildQueryVectorCacheKey(provider.id, provider.getModelId(this.settings), cleanContext));
+			if (!contextVector) return [];
 		}
+		const contextual = eligible
+			.filter((match) => {
+				const record = this.records.get(match.targetPath);
+				return record && (!contextVector || scoreSemanticMatch(query, record, contextVector, record.embedding ?? []) >= 0.35);
+			})
+			.sort((left, right) => (ranks.get(right.targetPath) ?? 0) - (ranks.get(left.targetPath) ?? 0) || right.score - left.score)
+			.slice(0, Math.max(6, limit));
+		if (!provider.rerank) return contextual.slice(0, Math.max(1, limit));
+		return this.rerankCandidates(normalizedQuery, context ? summarizeNote(context, 500) : undefined, vector, contextual, limit);
+	}
 
-		return this.rerankHybridMatches(normalizedQuery, currentPath, [...merged.values()])
-			.sort((left, right) => right.score - left.score)
-			.filter((match) => match.score >= getHybridNoLinkFloor(normalizedQuery, match, this.settings))
-			.slice(0, Math.max(1, limit));
+	private async rerankCandidates(query: string, context: string | undefined, vector: number[], matches: SemanticQueryMatch[], limit: number): Promise<SemanticQueryMatch[]> {
+		const provider = this.getActiveProvider();
+		if (!matches.length || !provider.rerank) return matches;
+		const pairs: Array<{ query: string; passage: string }> = [];
+		const evidence = matches.map(match => {
+			const record = this.records.get(match.targetPath);
+			const passages = record?.passages?.length ? record.passages : record ? [{ text: record.sourceText, embedding: record.embedding ?? [] }] : [];
+			return passages.slice().sort((a, b) => cosineSimilarity(vector, b.embedding) - cosineSimilarity(vector, a.embedding)).slice(0, 3).map(passage => {
+				const inputs = context && normalizeText(context) !== normalizeText(query) ? [query, `${query}\n${context}`] : [query];
+				return inputs.map(input => {
+					const key = JSON.stringify([input, passage.text]);
+					if (!this.relevanceCache.has(key)) pairs.push({ query: input, passage: passage.text });
+					return key;
+				});
+			});
+		});
+		try {
+			if (pairs.length) {
+				const scores = await provider.rerank(pairs);
+				if (scores.length !== pairs.length || !scores.every(Number.isFinite)) throw new Error("Invalid relevance scores.");
+				scores.forEach((score, i) => {
+					const pair = pairs[i];
+					if (pair) this.relevanceCache.set(JSON.stringify([pair.query, pair.passage]), score);
+				});
+			}
+			const results = matches.map((match, index) => ({ ...match,
+				relevanceScore: Math.max(...(evidence[index] ?? []).map(keys => Math.min(...keys.map(key => this.relevanceCache.get(key) ?? -Infinity)))),
+			})).filter(match => match.relevanceScore >= 0)
+				.sort((a, b) => b.relevanceScore - a.relevanceScore)
+				.slice(0, Math.max(1, limit));
+			// Cache full input pairs so note edits and context changes cannot reuse stale judgments.
+			while (this.relevanceCache.size > 8000) {
+				const oldest = this.relevanceCache.keys().next();
+				if (oldest.done) break;
+				this.relevanceCache.delete(oldest.value);
+			}
+			return results;
+		} catch (error) {
+			this.markProviderRuntimeFailure(provider.id, provider.getModelId(this.settings), error);
+			return [];
+		}
+	}
+
+	async prepareMatching(): Promise<void> {
+		const provider = this.getActiveProvider();
+		if (provider.rerank && this.getStatus().cachedCount > 0) {
+			try {
+				await provider.rerank([{ query: "local relevance", passage: "Local relevance scoring." }]);
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				this.lastProviderAvailability = { available: false, reason: `Semantic matching unavailable: ${message}` };
+				throw new Error(`Semantic matching could not start: ${message} Retry, or turn off AI matching for a direct-link scan.`);
+			}
+		}
 	}
 
 	async prewarmSimilarQueries(queries: string[], limit: number): Promise<void> {
@@ -738,28 +788,18 @@ export class SemanticIndex {
 			return;
 		}
 
-		const newVectors = await this.embedBatchSafely(provider, providerId, modelId, queriesToEmbed);
-		if (!newVectors) {
-			return;
+		const batchSize = getEmbeddingBatchSize(providerId, this.settings, queriesToEmbed.length);
+		for (let start = 0; start < queriesToEmbed.length; start += batchSize) {
+			const batch = queriesToEmbed.slice(start, start + batchSize);
+			const vectors = await this.embedBatchSafely(provider, providerId, modelId, batch.map((query) => formatEmbeddingInput(query, modelId, "query")));
+			if (!vectors) return;
+			vectors.forEach((vector, index) => {
+				const query = batch[index];
+				if (query) this.queryVectorCache.set(buildQueryVectorCacheKey(providerId, modelId, query), vector);
+			});
 		}
-		newVectors.forEach((vector, index) => {
-			const query = queriesToEmbed[index];
-			if (!query) {
-				return;
-			}
-			this.queryVectorCache.set(buildQueryVectorCacheKey(providerId, modelId, query), vector);
-		});
 	}
 
-	private async getOrCreateQueryVector(
-		provider: ReturnType<SemanticProviderRegistry["getById"]>,
-		providerId: string,
-		modelId: string,
-		query: string,
-	): Promise<number[] | null> {
-		await this.populateQueryVectors(provider, providerId, modelId, [query]);
-		return this.queryVectorCache.get(buildQueryVectorCacheKey(providerId, modelId, query)) ?? null;
-	}
 
 	private async embedBatchSafely(
 		provider: ReturnType<SemanticProviderRegistry["getById"]>,
@@ -768,72 +808,48 @@ export class SemanticIndex {
 		texts: string[],
 	): Promise<number[][] | null> {
 		try {
-			return provider.embedBatch
+			const vectors = provider.embedBatch
 				? await provider.embedBatch(texts, this.settings)
 				: await Promise.all(texts.map((text) => provider.embed(text, this.settings)));
+			const dimensions = vectors[0]?.length ?? 0;
+			if (vectors.length !== texts.length || dimensions === 0
+				|| vectors.some((vector) => vector.length !== dimensions || !vector.every(Number.isFinite)
+					|| !vector.some((value) => value !== 0))) {
+				throw new Error("The embedding model returned incomplete or invalid vectors. Please rebuild embeddings.");
+			}
+			return vectors;
 		} catch (error) {
 			this.markProviderRuntimeFailure(providerId, modelId, error);
 			return null;
 		}
 	}
 
-	private async embedBatchWithFallback(
+	private async embedDocuments(
 		provider: ReturnType<SemanticProviderRegistry["getById"]>,
 		modelId: string,
 		texts: string[],
-	): Promise<{ provider: ReturnType<SemanticProviderRegistry["getById"]>; modelId: string; embeddings: number[][] } | null> {
-		const embeddings = await this.embedBatchSafely(provider, provider.id, modelId, texts);
-		if (embeddings) {
-			return { provider, modelId, embeddings };
+	): Promise<{ provider: ReturnType<SemanticProviderRegistry["getById"]>; modelId: string; embeddings: number[][]; passages: EmbeddedPassage[][] } | null> {
+		const groups = texts.map((text) => splitEmbeddingPassages(text));
+		const passageTexts = groups.flat();
+		const vectors: number[][] = [];
+		const batchSize = getEmbeddingBatchSize(provider.id, this.settings, passageTexts.length);
+		for (let start = 0; start < passageTexts.length; start += batchSize) {
+			const batch = passageTexts.slice(start, start + batchSize).map((text) => formatEmbeddingInput(text, modelId, "document"));
+			const result = await this.embedBatchSafely(provider, provider.id, modelId, batch);
+			if (!result) return null;
+			vectors.push(...result);
 		}
-		for (const fallbackProvider of this.getEmbeddingFallbackProviders(provider.id)) {
-			const availability = await fallbackProvider.checkAvailability(this.settings);
-			if (!availability.available) {
-				continue;
-			}
-			const fallbackModelId = fallbackProvider.getModelId(this.settings);
-			const fallbackEmbeddings = await this.embedBatchSafely(fallbackProvider, fallbackProvider.id, fallbackModelId, texts);
-			if (!fallbackEmbeddings) {
-				continue;
-			}
-			return {
-				provider: fallbackProvider,
-				modelId: fallbackModelId,
-				embeddings: fallbackEmbeddings,
-			};
-		}
-		return null;
-	}
-
-	private getEmbeddingFallbackProviders(providerId: string): Array<ReturnType<SemanticProviderRegistry["getById"]>> {
-		const fallbackIds = providerId === "ollama"
-			? ["local-fallback"]
-			: ["local-fallback", "ollama"];
-		return fallbackIds
-			.map((id) => this.registry.getById(id))
-			.filter((provider) => provider.id !== providerId);
+		let offset = 0;
+		const passages = groups.map((group) => group.map((text) => ({ text, embedding: vectors[offset++] ?? [] })));
+		return { provider, modelId, passages, embeddings: passages.map((group) => meanEmbedding(group.map((passage) => passage.embedding))) };
 	}
 
 	private getActiveProvider(): ReturnType<SemanticProviderRegistry["getById"]> {
-		return this.registry.getById(this.activeProviderId ?? this.settings.semanticProviderId);
+		return this.getConfiguredProvider();
 	}
 
 	private getConfiguredProvider(): ReturnType<SemanticProviderRegistry["getById"]> {
 		return this.registry.getById(this.settings.semanticProviderId);
-	}
-
-	private pickActiveProviderId(records: Map<string, SemanticNoteRecord>, preferredProviderId?: string): string | null {
-		const counts = new Map<string, number>();
-		for (const record of records.values()) {
-			if (!record.providerId || !record.embedding) {
-				continue;
-			}
-			counts.set(record.providerId, (counts.get(record.providerId) ?? 0) + 1);
-		}
-		if (preferredProviderId && (counts.get(preferredProviderId) ?? 0) > 0) {
-			return preferredProviderId;
-		}
-		return [...counts.entries()].sort((left, right) => right[1] - left[1])[0]?.[0] ?? null;
 	}
 
 	private markProviderRuntimeFailure(providerId: string, modelId: string, error: unknown): void {
@@ -863,26 +879,12 @@ export class SemanticIndex {
 		}
 	}
 
-	private rerankHybridMatches(query: string, currentPath: string, matches: SemanticQueryMatch[]): SemanticQueryMatch[] {
-		const sourceRecord = this.records.get(currentPath) ?? null;
-		return matches.map((match) => {
-			const targetRecord = this.records.get(match.targetPath) ?? null;
-			if (!targetRecord) {
-				return match;
-			}
-			const score = match.score
-				+ contextualTargetBoost(query, sourceRecord, targetRecord)
-				- genericTargetPenalty(query, sourceRecord, targetRecord, this.settings);
-			return {
-				...match,
-				score: Math.max(0, Number(score.toFixed(4))),
-			};
-		});
-	}
 
 	private async rebuildApproximateIndex(providerId: string): Promise<void> {
+		this.lexicalIndex.rebuild([...this.records.values()]);
+		const modelId = this.registry.getById(providerId).getModelId(this.settings);
 		const records = [...this.records.values()]
-			.filter((record) => record.providerId === providerId && record.embedding)
+			.filter((record) => record.providerId === providerId && record.modelId === modelId && record.embedding)
 			.map((record) => ({
 				record,
 				embedding: record.embedding as number[],
@@ -907,7 +909,10 @@ export class SemanticIndex {
 		try {
 			const index = new HNSW(16, 200, dimension, "cosine", 64);
 			const annPathById = new Map<number, string>();
-			await index.buildIndex(records.map(({ record, embedding }, id) => {
+			const passageRecords = records.flatMap(({ record, embedding }) =>
+				(record.passages?.length ? record.passages : [{ embedding }]).map((passage) => ({ record, embedding: passage.embedding })),
+			);
+			await index.buildIndex(passageRecords.map(({ record, embedding }, id) => {
 				annPathById.set(id, record.path);
 				return {
 					id,
@@ -932,21 +937,23 @@ export class SemanticIndex {
 			return searchBruteForce(query, queryVector, scoredRecords, limit);
 		}
 
-		const recordByPath = new Map(scoredRecords.map(({ record }) => [record.path, record]));
+		const recordByPath = this.records;
 		let approximate: Array<{ id: number }> = [];
 		try {
-			approximate = this.annIndex.searchKNN(queryVector, Math.min(scoredRecords.length, Math.max(limit, 12)));
+			approximate = this.annIndex.searchKNN(queryVector, Math.min(this.annPathById.size, Math.max(limit * 4, 48)));
 		} catch {
 			this.annIndex = null;
 			this.annPathById.clear();
 			return searchBruteForce(query, queryVector, scoredRecords, limit);
 		}
+		const seenPaths = new Set<string>();
 		const matches = approximate
 			.map((item) => {
 				const path = this.annPathById.get(item.id);
-				if (!path) {
+				if (!path || seenPaths.has(path)) {
 					return null;
 				}
+				seenPaths.add(path);
 				const record = recordByPath.get(path);
 				if (!record || !record.embedding) {
 					return null;
@@ -976,7 +983,7 @@ export class SemanticIndex {
 	): SemanticQueryMatch[] {
 		if (this.annIndex) {
 			const matches: SemanticQueryMatch[] = [];
-			const overfetch = Math.min(this.searchableRecords.length, Math.max(limit * 6, 48));
+			const overfetch = Math.min(this.annPathById.size, Math.max(limit * 6, 48));
 			let approximate: Array<{ id: number }> = [];
 			try {
 				approximate = this.annIndex.searchKNN(queryVector, overfetch);
@@ -984,12 +991,14 @@ export class SemanticIndex {
 				this.annIndex = null;
 				this.annPathById.clear();
 			}
+			const seenPaths = new Set<string>();
 			for (const item of approximate) {
 				const path = this.annPathById.get(item.id);
 				const entry = path ? this.searchableRecordByPath.get(path) : null;
-				if (!entry || !this.isRelatedTargetAllowed(entry.record, currentPath, linkedTargets, providerId)) {
+				if (!entry || seenPaths.has(entry.record.path) || !this.isRelatedTargetAllowed(entry.record, currentPath, linkedTargets, providerId)) {
 					continue;
 				}
+				seenPaths.add(entry.record.path);
 				matches.push({
 					query,
 					targetPath: entry.record.path,
@@ -997,9 +1006,6 @@ export class SemanticIndex {
 					targetLink: entry.record.path.replace(/\.md$/i, ""),
 					score: scoreSemanticMatch(query, entry.record, queryVector, entry.embedding),
 				});
-				if (matches.length >= limit) {
-					break;
-				}
 			}
 			if (matches.length >= limit || this.annIndex) {
 				return matches.sort((left, right) => right.score - left.score).slice(0, Math.max(1, limit));
@@ -1017,49 +1023,23 @@ export class SemanticIndex {
 			&& record.providerId === providerId
 			&& Boolean(record.embedding)
 			&& !this.isExcludedTarget(record.path)
+			&& !shouldSkipStructuralSemanticTarget(record, this.settings)
 			&& !linkedTargets.has(record.path)
 			&& !linkedTargets.has(record.path.replace(/\.md$/i, ""))
 			&& !linkedTargets.has(record.title);
 	}
 
 	private searchSparse(query: string, limit: number, allowedTargetPaths?: Set<string>): SemanticQueryMatch[] {
-		const queryTerms = tokenize(query);
-		if (queryTerms.length === 0) {
-			return [];
-		}
-
-		const scoped = allowedTargetPaths && allowedTargetPaths.size > 0 && allowedTargetPaths.size <= 128;
-		const resultKey = scoped ? "" : buildSparseResultCacheKey(query, limit);
-		const cached = this.sparseResultCache.get(resultKey);
-		if (!scoped && cached) {
-			return cached;
-		}
-
-		const records = scoped
-			? Array.from(allowedTargetPaths ?? [])
-				.map((path) => this.records.get(path))
-				.filter((record): record is SemanticNoteRecord => Boolean(record))
-			: [...this.records.values()];
-		const matches = records
-			.filter((record) => !this.isExcludedTarget(record.path))
-			.map((record) => ({
-				record,
-				score: sparseScore(queryTerms, record),
-			}))
-			.filter((entry) => entry.score > 0)
-			.sort((left, right) => right.score - left.score)
-			.slice(0, Math.max(1, limit))
-			.map(({ record, score }) => ({
-				query,
-				targetPath: record.path,
-				targetTitle: record.title,
-				targetLink: record.path.replace(/\.md$/i, ""),
-				score,
-			}));
-		if (!scoped) {
-			this.sparseResultCache.set(resultKey, matches);
-		}
-		return matches;
+		return this.lexicalIndex.search(query, allowedTargetPaths)
+			.filter((match) => !this.isExcludedTarget(match.path))
+			.slice(0, limit)
+			.flatMap((match) => {
+				const record = this.records.get(match.path);
+				return record ? [{
+					query, targetPath: record.path, targetTitle: record.title,
+					targetLink: record.path.replace(/\.md$/i, ""), score: match.score,
+				}] : [];
+			});
 	}
 
 	private isExcludedTarget(path: string): boolean {
@@ -1091,140 +1071,14 @@ function searchBruteForce(
 		.slice(0, Math.max(1, limit));
 }
 
-function getRecordSearchMetadata(record: SemanticNoteRecord): SemanticRecordSearchMetadata {
-	const cached = recordSearchMetadataCache.get(record);
-	if (cached) {
-		return cached;
-	}
-
-	const summaryCounts = new Map<string, number>();
-	for (const term of tokenize(record.summary)) {
-		summaryCounts.set(term, (summaryCounts.get(term) ?? 0) + 1);
-	}
-	const normalizedTitle = normalizeText(record.title);
-	const normalizedAliases = record.aliases.map(normalizeText);
-	const metadata: SemanticRecordSearchMetadata = {
-		normalizedTitle,
-		normalizedAliases,
-		titleTerms: new Set(tokenize(record.title)),
-		aliasTerms: new Set(record.aliases.flatMap((alias) => tokenize(alias))),
-		tagTerms: new Set(record.tags.flatMap((tag) => tokenize(tag))),
-		summaryTerms: new Set(summaryCounts.keys()),
-		summaryCounts,
-		titleAcronym: buildPhraseAcronym(record.title),
-		aliasAcronyms: record.aliases
-			.map((alias) => buildPhraseAcronym(alias))
-			.filter((value): value is string => Boolean(value)),
-		normalizedTitleCompact: normalizedTitle.replace(/\s+/g, ""),
-		normalizedAliasesCompact: normalizedAliases.map((alias) => alias.replace(/\s+/g, "")),
-		compactPhrases: [record.title, ...record.aliases]
-			.map((phrase) => compactNormalizeText(phrase))
-			.filter((phrase) => phrase.length >= 4),
-		canonicalBoost: canonicalTargetBoost(record),
-		targetPenalty: targetPenalty(record),
-	};
-	recordSearchMetadataCache.set(record, metadata);
-	return metadata;
-}
-
-function scoreSemanticMatch(query: string, record: SemanticNoteRecord, queryVector: number[], embedding: number[]): number {
-	const baseScore = cosineSimilarity(queryVector, embedding);
-	const metadata = getRecordSearchMetadata(record);
-	const normalizedQuery = normalizeText(query);
-	const queryTerms = new Set(normalizedQuery.split(" ").filter(Boolean));
-
-	let lexicalOverlap = 0;
-	for (const term of queryTerms) {
-		if (metadata.titleTerms.has(term)) {
-			lexicalOverlap += 1;
-		}
-	}
-	const titleOverlapBoost = queryTerms.size > 0 ? (lexicalOverlap / queryTerms.size) * 0.12 : 0;
-	const aliasOverlapBoost = overlapRatio(queryTerms, metadata.aliasTerms) * 0.12;
-	const summaryOverlapBoost = overlapRatio(queryTerms, metadata.summaryTerms) * 0.04;
-	const tagOverlapBoost = overlapRatio(queryTerms, metadata.tagTerms) * 0.02;
-	const exactSingleTermBoost = exactSingleTermSemanticBoost(queryTerms, metadata.titleTerms, metadata.aliasTerms, metadata.tagTerms);
-	const acronymBoost = acronymSemanticBoost(normalizedQuery, record);
-	const fuzzyBoost = fuzzyPhraseBoost(query, record);
-	return baseScore + titleOverlapBoost + aliasOverlapBoost + summaryOverlapBoost + tagOverlapBoost + exactSingleTermBoost + acronymBoost + fuzzyBoost + metadata.canonicalBoost - metadata.targetPenalty;
-}
-
-function contextualTargetBoost(
-	query: string,
-	sourceRecord: SemanticNoteRecord | null,
-	targetRecord: SemanticNoteRecord,
-): number {
-	let boost = 0;
-	const normalizedQuery = normalizeText(query);
-	const normalizedTitle = normalizeText(targetRecord.title);
-	const normalizedAliases = targetRecord.aliases.map(normalizeText);
-
-	if (normalizedTitle === normalizedQuery || normalizedAliases.includes(normalizedQuery)) {
-		boost += 0.08;
-	}
-	if (sourceRecord && sharesVaultRegion(sourceRecord.path, targetRecord.path)) {
-		boost += 0.035;
-	}
-	if (sourceRecord && hasTagOverlap(sourceRecord.tags, targetRecord.tags)) {
-		boost += 0.035;
-	}
-	if (targetRecord.aliases.length > 0) {
-		boost += 0.015;
-	}
-	return boost;
-}
-
-function genericTargetPenalty(
-	query: string,
-	sourceRecord: SemanticNoteRecord | null,
-	targetRecord: SemanticNoteRecord,
-	settings: SemanticAutoLinkerSettings,
-): number {
-	const normalizedQuery = normalizeText(query);
-	const normalizedTitle = normalizeText(targetRecord.title);
-	const titleTerms = tokenize(targetRecord.title);
-	const queryTerms = tokenize(query);
-	const genericTerms = new Set((settings.genericTargetTerms ?? FALLBACK_GENERIC_TARGET_TERMS).map(normalizeText));
-	let penalty = 0;
-
-	if (titleTerms.length === 1 && genericTerms.has(normalizedTitle)) {
-		penalty += 0.2;
-	}
-	if (queryTerms.length === 1 && genericTerms.has(normalizedQuery)) {
-		penalty += 0.16;
-	}
-	if (shouldSkipStructuralSemanticTarget(targetRecord, settings)) {
-		penalty += 0.24;
-	}
-	if (sourceRecord && sharesVaultRegion(sourceRecord.path, targetRecord.path)) {
-		penalty *= 0.45;
-	}
-	return penalty;
-}
-
-function getHybridNoLinkFloor(query: string, match: SemanticQueryMatch, settings: SemanticAutoLinkerSettings): number {
-	const queryTerms = tokenize(query);
-	const titleTerms = tokenize(match.targetTitle);
-	const genericTerms = new Set((settings.genericTargetTerms ?? FALLBACK_GENERIC_TARGET_TERMS).map(normalizeText));
-	if (queryTerms.length === 1 && genericTerms.has(queryTerms[0] ?? "")) {
-		return 0.5;
-	}
-	if (titleTerms.length === 1 && genericTerms.has(titleTerms[0] ?? "")) {
-		return 0.48;
-	}
-	if (matchesAnyStructuralPattern(match.targetTitle, match.targetPath, settings.excludedTargetPatterns ?? [])) {
-		return 0.9;
-	}
-	if (settings.skipStructuralTargets !== false && matchesAnyStructuralPattern(match.targetTitle, match.targetPath, settings.structuralTargetPatterns ?? FALLBACK_STRUCTURAL_TARGET_PATTERNS)) {
-		return 0.48;
-	}
-	return 0.28;
+function scoreSemanticMatch(_query: string, record: SemanticNoteRecord, queryVector: number[], embedding: number[]): number {
+	return record.passages?.length
+		? record.passages.reduce((best, passage) => Math.max(best, cosineSimilarity(queryVector, passage.embedding)), Number.NEGATIVE_INFINITY)
+		: cosineSimilarity(queryVector, embedding);
 }
 
 function shouldSkipStructuralSemanticTarget(record: SemanticNoteRecord, settings: SemanticAutoLinkerSettings): boolean {
-	if (settings.skipStructuralTargets === false || record.aliases.length > 0) {
-		return false;
-	}
+	if (settings.skipStructuralTargets === false || record.aliases.length > 0) return false;
 	return matchesAnyStructuralPattern(record.title, record.path, settings.structuralTargetPatterns ?? FALLBACK_STRUCTURAL_TARGET_PATTERNS);
 }
 
@@ -1243,280 +1097,6 @@ function wildcardPatternToRegex(pattern: string): RegExp {
 	return new RegExp(`^${escaped}$`, "i");
 }
 
-function sharesVaultRegion(leftPath: string, rightPath: string): boolean {
-	const leftFolder = firstFolder(leftPath);
-	const rightFolder = firstFolder(rightPath);
-	return Boolean(leftFolder && leftFolder === rightFolder);
-}
-
-function firstFolder(path: string): string {
-	const [folder] = path.split("/");
-	return path.includes("/") ? folder ?? "" : "";
-}
-
-function hasTagOverlap(leftTags: string[], rightTags: string[]): boolean {
-	const left = new Set(leftTags.map(normalizeText).filter(Boolean));
-	return rightTags.some((tag) => left.has(normalizeText(tag)));
-}
-
-function exactSingleTermSemanticBoost(
-	queryTerms: Set<string>,
-	titleTerms: Set<string>,
-	aliasTerms: Set<string>,
-	tagTerms: Set<string>,
-): number {
-	if (queryTerms.size !== 1) {
-		return 0;
-	}
-	const [term] = [...queryTerms];
-	if (!term) {
-		return 0;
-	}
-
-	let boost = 0;
-	if (titleTerms.has(term)) {
-		boost += 0.18;
-	}
-	if (aliasTerms.has(term)) {
-		boost += 0.16;
-	}
-	if (tagTerms.has(term)) {
-		boost += 0.2;
-	}
-	return boost;
-}
-
-function sparseScore(queryTerms: string[], record: SemanticNoteRecord): number {
-	const metadata = getRecordSearchMetadata(record);
-
-	let score = 0;
-	for (const term of queryTerms) {
-		if (metadata.titleTerms.has(term)) {
-			score += 0.9;
-		}
-		if (metadata.aliasTerms.has(term)) {
-			score += 0.8;
-		}
-		if (metadata.tagTerms.has(term)) {
-			score += 0.7;
-		}
-		const summaryHits = metadata.summaryCounts.get(term) ?? 0;
-		if (summaryHits > 0) {
-			score += Math.min(0.45, 0.18 + (summaryHits * 0.08));
-		}
-	}
-
-	const normalizedQuery = normalizeText(queryTerms.join(" "));
-	if (normalizedQuery && metadata.normalizedAliases.includes(normalizedQuery)) {
-		score += 0.45;
-	}
-	if (normalizedQuery && metadata.normalizedTitle === normalizedQuery) {
-		score += 0.5;
-	}
-	score += sparseAcronymBoost(normalizedQuery, record);
-	score += sparseFuzzyPhraseBoost(queryTerms.join(" "), record);
-	score += metadata.canonicalBoost * 3;
-	score -= metadata.targetPenalty * 3;
-
-	return Math.max(0, score);
-}
-
-function acronymSemanticBoost(normalizedQuery: string, record: SemanticNoteRecord): number {
-	if (!normalizedQuery) {
-		return 0;
-	}
-	const queryAcronym = buildPhraseAcronym(normalizedQuery);
-	if (!queryAcronym || queryAcronym.length < 2) {
-		return 0;
-	}
-
-	const metadata = getRecordSearchMetadata(record);
-
-	let boost = 0;
-	if (metadata.titleAcronym === queryAcronym) {
-		boost += 0.24;
-	}
-	if (metadata.aliasAcronyms.includes(queryAcronym)) {
-		boost += 0.22;
-	}
-	if (metadata.normalizedTitleCompact === queryAcronym) {
-		boost += 0.28;
-	}
-	if (metadata.normalizedAliasesCompact.includes(queryAcronym)) {
-		boost += 0.26;
-	}
-	return boost;
-}
-
-function sparseAcronymBoost(normalizedQuery: string, record: SemanticNoteRecord): number {
-	if (!normalizedQuery) {
-		return 0;
-	}
-	const queryAcronym = buildPhraseAcronym(normalizedQuery);
-	if (!queryAcronym || queryAcronym.length < 2) {
-		return 0;
-	}
-	const metadata = getRecordSearchMetadata(record);
-
-	let boost = 0;
-	if (metadata.normalizedTitleCompact === queryAcronym) {
-		boost += 1.2;
-	}
-	if (metadata.normalizedAliasesCompact.includes(queryAcronym)) {
-		boost += 1.1;
-	}
-	if (metadata.titleAcronym === queryAcronym) {
-		boost += 0.95;
-	}
-	if (metadata.aliasAcronyms.includes(queryAcronym)) {
-		boost += 0.9;
-	}
-	return boost;
-}
-
-function fuzzyPhraseBoost(query: string, record: SemanticNoteRecord): number {
-	const compactQuery = compactNormalizeText(query);
-	if (compactQuery.length < 4) {
-		return 0;
-	}
-
-	let best = 0;
-	for (const compactPhrase of getRecordSearchMetadata(record).compactPhrases) {
-		if (compactPhrase === compactQuery) {
-			best = Math.max(best, 0.22);
-			continue;
-		}
-		const similarity = characterDice(compactQuery, compactPhrase);
-		if (similarity >= 0.72) {
-			best = Math.max(best, 0.06 + ((similarity - 0.72) * 0.5));
-		}
-	}
-	return best;
-}
-
-function sparseFuzzyPhraseBoost(query: string, record: SemanticNoteRecord): number {
-	const compactQuery = compactNormalizeText(query);
-	if (compactQuery.length < 4) {
-		return 0;
-	}
-
-	let best = 0;
-	for (const compactPhrase of getRecordSearchMetadata(record).compactPhrases) {
-		if (compactPhrase === compactQuery) {
-			best = Math.max(best, 0.9);
-			continue;
-		}
-		const similarity = characterDice(compactQuery, compactPhrase);
-		if (similarity >= 0.72) {
-			best = Math.max(best, 0.18 + ((similarity - 0.72) * 1.4));
-		}
-	}
-	return best;
-}
-
-function targetPenalty(record: SemanticNoteRecord): number {
-	const normalizedTitle = normalizeText(record.title);
-	const normalizedPath = normalizeText(record.path);
-	const normalizedTags = record.tags.map((tag) => normalizeText(tag)).join(" ");
-	let penalty = 0;
-
-	if (containsAny(normalizedTitle, ["benchmark", "guide", "map", "template", "archive", "fixture", "probe"])) {
-		penalty += 0.18;
-	}
-	if (containsAny(normalizedPath, ["benchmark", "guide", "template", "archive", "probe"])) {
-		penalty += 0.12;
-	}
-	if (containsAny(normalizedPath, ["daily", "current note"])) {
-		penalty += 0.14;
-	}
-	if (containsAny(normalizedPath, ["idea", "hobby system"])) {
-		penalty += 0.08;
-	}
-	if (containsAny(normalizedTags, ["benchmark", "fixture", "probe"])) {
-		penalty += 0.12;
-	}
-	if (containsAny(normalizedTags, ["daily", "ideas", "hobby"])) {
-		penalty += 0.08;
-	}
-	if (containsAny(normalizedTitle, ["challenge", "playground"])) {
-		penalty += 0.06;
-	}
-	if (containsAny(normalizedPath, ["semantic playground"])) {
-		penalty += 0.04;
-	}
-	if (containsAny(normalizedTags, ["semantic", "playground"])) {
-		penalty += 0.04;
-	}
-
-	return penalty;
-}
-
-function canonicalTargetBoost(record: SemanticNoteRecord): number {
-	const normalizedPath = normalizeText(record.path);
-	const normalizedTags = record.tags.map((tag) => normalizeText(tag)).join(" ");
-	let boost = 0;
-
-	if (containsAny(normalizedPath, ["research"])) {
-		boost += 0.03;
-	}
-	if (containsAny(normalizedTags, ["research", "ml", "pkm"])) {
-		boost += 0.02;
-	}
-	if (record.aliases.length > 0) {
-		boost += 0.02;
-	}
-
-	return boost;
-}
-
-function containsAny(value: string, terms: string[]): boolean {
-	return terms.some((term) => value.includes(term));
-}
-
-function buildPhraseAcronym(value: string): string | null {
-	const parts = tokenize(value).filter((part) => part.length > 0);
-	if (parts.length < 2) {
-		return null;
-	}
-	return parts.map((part) => part[0]?.toLowerCase() ?? "").join("");
-}
-
-function characterDice(left: string, right: string): number {
-	const leftGrams = buildCharacterGrams(left);
-	const rightGrams = buildCharacterGrams(right);
-	if (leftGrams.size === 0 || rightGrams.size === 0) {
-		return 0;
-	}
-	let overlap = 0;
-	for (const gram of leftGrams) {
-		if (rightGrams.has(gram)) {
-			overlap += 1;
-		}
-	}
-	return (2 * overlap) / (leftGrams.size + rightGrams.size);
-}
-
-function buildCharacterGrams(value: string): Set<string> {
-	const padded = ` ${value} `;
-	const grams = new Set<string>();
-	for (let index = 0; index < padded.length - 2; index += 1) {
-		grams.add(padded.slice(index, index + 3));
-	}
-	return grams;
-}
-
-function overlapRatio(queryTerms: Set<string>, candidateTerms: Set<string>): number {
-	if (queryTerms.size === 0 || candidateTerms.size === 0) {
-		return 0;
-	}
-	let overlap = 0;
-	for (const term of queryTerms) {
-		if (candidateTerms.has(term)) {
-			overlap += 1;
-		}
-	}
-	return overlap / queryTerms.size;
-}
 
 function buildQueryVectorCacheKey(providerId: string, modelId: string, query: string): string {
 	return `${providerId}::${modelId}::${normalizeText(query)}`;
@@ -1526,9 +1106,6 @@ function buildQueryResultCacheKey(providerId: string, modelId: string, query: st
 	return `${providerId}::${modelId}::${limit}::${normalizeText(query)}`;
 }
 
-function buildSparseResultCacheKey(query: string, limit: number): string {
-	return `${limit}::${normalizeText(query)}`;
-}
 
 function getExpandedHybridLimit(limit: number): number {
 	return Math.max(limit * 4, 24);
@@ -1545,12 +1122,15 @@ async function notifyProgress(
 }
 
 function summarizeNote(source: string, maxLength: number): string {
-	const cleaned = source
+	const cleaned = removeNonContentHtml(source)
 		.replace(FRONTMATTER_REGEX, "")
+		.replace(/%%[\s\S]*?(?:%%|$)/g, " ")
+		.replace(/<!--[\s\S]*?(?:-->|$)/g, " ")
 		.replace(FENCED_BLOCK_REGEX, " ")
 		.replace(INLINE_CODE_REGEX, " ")
 		.replace(WIKILINK_REGEX, (_full, target: string, alias: string | undefined) => alias ?? target)
 		.replace(MARKDOWN_LINK_REGEX, "$1")
+		.replace(/(?:https?:\/\/|www\.)[^\s<>]+/gi, " ")
 		.replace(HEADING_REGEX, "")
 		.replace(/\s+/g, " ")
 		.trim();

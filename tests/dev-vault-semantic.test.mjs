@@ -74,7 +74,7 @@ test("semantic challenge note keeps strong deterministic matches and avoids benc
 	assert.ok(!targetTitles.includes("Semantic Benchmark Map"));
 });
 
-test("semantic rebuild continues all notes after provider fallback changes batch size", async () => {
+test("semantic rebuild reports model failure instead of replacing AI with word hashes", async () => {
 	const notes = Array.from({ length: 57 }, (_value, index) => ({
 		path: `Note ${index + 1}.md`,
 		title: `Note ${index + 1}`,
@@ -155,10 +155,11 @@ test("semantic rebuild continues all notes after provider fallback changes batch
 
 	const status = await semanticIndex.rebuild();
 
-	assert.equal(status.providerId, "local-fallback");
-	assert.equal(status.cachedCount, notes.length);
-	assert.equal(status.pendingCount, 0);
-	assert.equal(Object.keys(cache).length, notes.length);
+	assert.equal(status.providerId, "transformers");
+	assert.equal(status.available, false);
+	assert.equal(status.cachedCount, 0);
+	assert.equal(status.pendingCount, notes.length);
+	assert.equal(Object.keys(cache).length, 0);
 });
 
 test("semantic suggestions use tighter anchors", async () => {

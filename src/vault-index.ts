@@ -6,6 +6,7 @@ import { normalizePathToLink, normalizeText, tokenize, uniqueStrings } from "./t
 type AliasCache = {
 	aliases?: string | string[];
 	tags?: Array<{ tag: string }>;
+	frontmatter?: { aliases?: string | string[]; tags?: string | string[]; "excalidraw-plugin"?: unknown };
 };
 
 export class VaultIndex {
@@ -100,7 +101,8 @@ export class VaultIndex {
 		if (this.settings.excludedFiles.includes(file.path)) {
 			return false;
 		}
-		if (isGeneratedDrawingMarkdown(file.path)) {
+		const metadata = this.app.metadataCache.getFileCache(file) as AliasCache | null;
+		if (isGeneratedDrawingMarkdown(file.path) || metadata?.frontmatter?.["excalidraw-plugin"] !== undefined) {
 			return false;
 		}
 
@@ -111,8 +113,11 @@ export class VaultIndex {
 
 	private buildRecord(file: TFile): NoteRecord {
 		const cache = this.app.metadataCache.getFileCache(file) as AliasCache | null;
-		const aliases = this.settings.enableAliasMatching ? parseAliases(cache?.aliases) : [];
-		const tags = uniqueStrings((cache?.tags ?? []).map((tag) => tag.tag));
+		const aliases = this.settings.enableAliasMatching ? parseAliases(cache?.frontmatter?.aliases ?? cache?.aliases) : [];
+		const tags = uniqueStrings([
+			...(cache?.tags ?? []).map((tag) => tag.tag),
+			...parseAliases(cache?.frontmatter?.tags),
+		]);
 		const title = file.basename;
 		const lookupKeys = uniqueStrings([title, ...aliases].map(normalizeText).filter(Boolean));
 
