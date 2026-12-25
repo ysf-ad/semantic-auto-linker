@@ -115,7 +115,6 @@ export class SemanticAutoLinkerSettingTab extends PluginSettingTab {
 			.addSlider((slider) =>
 				slider
 					.setLimits(1, 50, 1)
-					.setDynamicTooltip()
 					.setValue(this.plugin.settings.maxLinksPerNote)
 					.onChange(async (value) => {
 						this.plugin.settings.maxLinksPerNote = value;
@@ -281,7 +280,6 @@ export class SemanticAutoLinkerSettingTab extends PluginSettingTab {
 			.addSlider((slider) =>
 				slider
 					.setLimits(1, 12, 1)
-					.setDynamicTooltip()
 					.setValue(this.plugin.settings.seeAlsoCount)
 					.onChange(async (value) => {
 						this.plugin.settings.seeAlsoCount = value;
@@ -357,7 +355,6 @@ export class SemanticAutoLinkerSettingTab extends PluginSettingTab {
 			.addSlider((slider) =>
 				slider
 					.setLimits(1, 20, 1)
-					.setDynamicTooltip()
 					.setValue(this.plugin.settings.semanticTopK)
 					.onChange(async (value) => {
 						this.plugin.settings.semanticTopK = value;
@@ -432,7 +429,6 @@ export class SemanticAutoLinkerSettingTab extends PluginSettingTab {
 			.addSlider((slider) =>
 				slider
 					.setLimits(120, 800, 20)
-					.setDynamicTooltip()
 					.setValue(this.plugin.settings.semanticSummaryLength)
 					.onChange(async (value) => {
 						this.plugin.settings.semanticSummaryLength = value;
@@ -460,7 +456,6 @@ export class SemanticAutoLinkerSettingTab extends PluginSettingTab {
 			.addSlider((slider) =>
 				slider
 					.setLimits(200, 1600, 20)
-					.setDynamicTooltip()
 					.setValue(this.plugin.settings.semanticExplorerLabelDistance)
 					.onChange(async (value) => {
 						this.plugin.settings.semanticExplorerLabelDistance = value;
@@ -474,7 +469,6 @@ export class SemanticAutoLinkerSettingTab extends PluginSettingTab {
 			.addSlider((slider) =>
 				slider
 					.setLimits(0.2, 0.8, 0.01)
-					.setDynamicTooltip()
 					.setValue(this.plugin.settings.semanticDisplayThreshold)
 					.onChange(async (value) => {
 						this.plugin.settings.semanticDisplayThreshold = Number(value.toFixed(2));
@@ -488,7 +482,6 @@ export class SemanticAutoLinkerSettingTab extends PluginSettingTab {
 			.addSlider((slider) =>
 				slider
 					.setLimits(0.4, 0.9, 0.01)
-					.setDynamicTooltip()
 					.setValue(this.plugin.settings.semanticAcceptanceThreshold)
 					.onChange(async (value) => {
 						this.plugin.settings.semanticAcceptanceThreshold = Number(value.toFixed(2));
@@ -512,7 +505,6 @@ export class SemanticAutoLinkerSettingTab extends PluginSettingTab {
 			.addSlider((slider) =>
 				slider
 					.setLimits(15, 240, 15)
-					.setDynamicTooltip()
 					.setValue(this.plugin.settings.autoRefreshMinutes)
 					.onChange(async (value) => {
 						this.plugin.settings.autoRefreshMinutes = value;

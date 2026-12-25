@@ -879,10 +879,11 @@ export class VaultReviewModal extends Modal {
 
 		const active = progress.status === "running" || progress.status === "updating";
 		const ratio = progress.total > 0 ? Math.max(0, Math.min(1, progress.current / progress.total)) : 0;
+		const indeterminate = active && progress.current === 0;
 		this.progressShellEl.toggleClass("is-active", active || progress.status === "failed");
 		this.progressShellEl.toggleClass("is-error", progress.status === "failed");
-		this.progressShellEl.toggleClass("is-indeterminate", active && progress.current === 0);
-		this.progressFillEl.setCssProps({ width: `${Math.max(active ? 4 : 0, Math.round(ratio * 100))}%` });
+		this.progressShellEl.toggleClass("is-indeterminate", indeterminate);
+		this.progressFillEl.setCssProps({ width: indeterminate ? "32%" : `${Math.max(active ? 4 : 0, Math.round(ratio * 100))}%` });
 		if (!active && progress.status !== "failed") {
 			this.progressCopyEl.setText(progress.message);
 			return;

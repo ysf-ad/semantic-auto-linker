@@ -969,7 +969,8 @@ export class SemanticIndex {
 	}
 
 	private async readFileForSemanticIndex(file: TFile): Promise<string | null> {
-		let timeoutId: ReturnType<typeof setTimeout> | null = null;
+		const timerHost = typeof window !== "undefined" ? window : globalThis;
+		let timeoutId: ReturnType<typeof globalThis.setTimeout> | null = null;
 		const readFile = this.app.vault.cachedRead
 			? this.app.vault.cachedRead(file)
 			: this.app.vault.read(file);
@@ -977,12 +978,12 @@ export class SemanticIndex {
 			return await Promise.race([
 				readFile,
 				new Promise<null>((resolve) => {
-					timeoutId = setTimeout(() => resolve(null), SEMANTIC_READ_TIMEOUT_MS);
+					timeoutId = timerHost.setTimeout(() => resolve(null), SEMANTIC_READ_TIMEOUT_MS);
 				}),
 			]);
 		} finally {
 			if (timeoutId !== null) {
-				clearTimeout(timeoutId);
+				timerHost.clearTimeout(timeoutId);
 			}
 		}
 	}
@@ -1642,7 +1643,7 @@ async function fastTopKPca(vectors: number[][], componentsCount: number): Promis
 
 		components.push(v);
 		await new Promise<void>((resolve) => {
-			setTimeout(resolve, 0);
+			(typeof window !== "undefined" ? window : globalThis).setTimeout(resolve, 0);
 		});
 	}
 

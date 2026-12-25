@@ -353,13 +353,14 @@ async function loadTransformersExtractor(model: string, configuredDevice: Transf
 }
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
-	let timeoutId: ReturnType<typeof setTimeout> | null = null;
+	const timerHost = typeof window !== "undefined" ? window : globalThis;
+	let timeoutId: ReturnType<typeof globalThis.setTimeout> | null = null;
 	const timeout = new Promise<never>((_resolve, reject) => {
-		timeoutId = setTimeout(() => reject(new Error(message)), timeoutMs);
+		timeoutId = timerHost.setTimeout(() => reject(new Error(message)), timeoutMs);
 	});
 	return Promise.race([promise, timeout]).finally(() => {
 		if (timeoutId !== null) {
-			clearTimeout(timeoutId);
+			timerHost.clearTimeout(timeoutId);
 		}
 	});
 }

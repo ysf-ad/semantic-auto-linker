@@ -79,7 +79,8 @@ async function loadScorer(): Promise<ScorePairs> {
 }
 
 function timed<T>(work: Promise<T>, ms: number, message: string): Promise<T> {
-	let timer: ReturnType<typeof setTimeout>;
-	const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(message)), ms); });
-	return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
+	const timerHost = typeof window !== "undefined" ? window : globalThis;
+	let timer: ReturnType<typeof globalThis.setTimeout>;
+	const timeout = new Promise<never>((_, reject) => { timer = timerHost.setTimeout(() => reject(new Error(message)), ms); });
+	return Promise.race([work, timeout]).finally(() => timerHost.clearTimeout(timer));
 }

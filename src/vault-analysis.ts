@@ -169,17 +169,18 @@ async function readFileWithTimeout(
 	readFile: (record: NoteRecord) => Promise<string>,
 	record: NoteRecord,
 ): Promise<string | null> {
-	let timeoutId: ReturnType<typeof setTimeout> | null = null;
+	const timerHost = typeof window !== "undefined" ? window : globalThis;
+	let timeoutId: ReturnType<typeof globalThis.setTimeout> | null = null;
 	try {
 		return await Promise.race([
 			readFile(record),
 			new Promise<null>((resolve) => {
-				timeoutId = setTimeout(() => resolve(null), VAULT_READ_TIMEOUT_MS);
+				timeoutId = timerHost.setTimeout(() => resolve(null), VAULT_READ_TIMEOUT_MS);
 			}),
 		]);
 	} finally {
 		if (timeoutId !== null) {
-			clearTimeout(timeoutId);
+			timerHost.clearTimeout(timeoutId);
 		}
 	}
 }
@@ -192,7 +193,7 @@ function throwIfAborted(signal?: AbortSignal): void {
 
 function yieldToUi(): Promise<void> {
 	return new Promise((resolve) => {
-		setTimeout(resolve, 0);
+		(typeof window !== "undefined" ? window : globalThis).setTimeout(resolve, 0);
 	});
 }
 

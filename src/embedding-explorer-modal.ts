@@ -145,7 +145,6 @@ export class EmbeddingExplorerModal extends Modal {
 			.addSlider((slider) =>
 				slider
 					.setLimits(200, 1600, 20)
-					.setDynamicTooltip()
 					.setValue(this.plugin.settings.semanticExplorerLabelDistance)
 					.onChange(async (value) => {
 						this.plugin.settings.semanticExplorerLabelDistance = value;

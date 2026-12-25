@@ -401,7 +401,7 @@ async function withElementBusy(element: HTMLElement, busyLabel: string, action: 
 	element.addClass("is-loading");
 	element.setAttribute("aria-busy", "true");
 	const busy = element.createSpan({ cls: "semantic-auto-linker-button-busy", text: busyLabel });
-	if (element instanceof HTMLButtonElement) {
+	if (isButtonElement(element)) {
 		element.disabled = true;
 	}
 	try {
@@ -410,10 +410,14 @@ async function withElementBusy(element: HTMLElement, busyLabel: string, action: 
 		busy.remove();
 		element.removeClass("is-loading");
 		element.removeAttribute("aria-busy");
-		if (element instanceof HTMLButtonElement) {
+		if (isButtonElement(element)) {
 			element.disabled = false;
 		}
 	}
+}
+
+function isButtonElement(element: HTMLElement): element is HTMLButtonElement {
+	return element.tagName === "BUTTON";
 }
 
 async function withButtonBusy(button: HTMLButtonElement, busyText: string, action: () => Promise<void>): Promise<void> {
