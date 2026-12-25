@@ -56,6 +56,10 @@ export class SemanticIndex {
 	private relevanceCache = new Map<string, number>();
 	private annIndex: HNSW | null = null;
 	private annPathById = new Map<number, string>();
+	private lexicalIndexDirty = false;
+	private approximateIndexDirty = false;
+	private approximateIndexProviderId: string | null = null;
+	private approximateIndexBuildPromise: Promise<void> | null = null;
 	private searchableRecords: Array<{ record: SemanticNoteRecord; embedding: number[] }> = [];
 	private searchableRecordByPath = new Map<string, { record: SemanticNoteRecord; embedding: number[] }>();
 	private excludedTargetRegexes: RegExp[] = [];
@@ -143,7 +147,12 @@ export class SemanticIndex {
 		this.queryVectorCache.clear();
 		this.queryResultCache.clear();
 		this.sparseResultCache.clear();
-		await this.rebuildApproximateIndex(this.settings.semanticProviderId);
+		this.refreshSearchableRecords(provider.id);
+		this.lexicalIndexDirty = true;
+		this.approximateIndexDirty = true;
+		this.approximateIndexProviderId = provider.id;
+		this.annIndex = null;
+		this.annPathById.clear();
 	}
 
 	invalidateFile(path: string): void {
@@ -153,6 +162,7 @@ export class SemanticIndex {
 		this.queryResultCache.clear();
 		this.sparseResultCache.clear();
 		this.searchableRecordByPath.delete(path);
+		this.approximateIndexDirty = true;
 	}
 
 	async updateFileEmbedding(note: NoteRecord, file: TFile, source: string): Promise<boolean> {
@@ -195,7 +205,6 @@ export class SemanticIndex {
 		this.queryVectorCache.clear();
 		this.queryResultCache.clear();
 		this.sparseResultCache.clear();
-		this.searchableRecordByPath.delete(note.path);
 		this.cache[note.path] = {
 			path: note.path,
 			providerId: activeProvider.id,
@@ -207,7 +216,12 @@ export class SemanticIndex {
 			passages: vectors.passages[0],
 			updatedAt: Date.now(),
 		};
-		await this.rebuildApproximateIndex(activeProvider.id);
+		this.refreshSearchableRecords(activeProvider.id);
+		this.lexicalIndexDirty = true;
+		this.approximateIndexDirty = true;
+		this.approximateIndexProviderId = activeProvider.id;
+		this.annIndex = null;
+		this.annPathById.clear();
 
 		return true;
 	}
@@ -228,6 +242,9 @@ export class SemanticIndex {
 		this.sparseResultCache.clear();
 		this.annIndex = null;
 		this.annPathById.clear();
+		this.lexicalIndexDirty = false;
+		this.approximateIndexDirty = false;
+		this.approximateIndexProviderId = null;
 		this.searchableRecords = [];
 		this.searchableRecordByPath.clear();
 	}
@@ -445,6 +462,7 @@ export class SemanticIndex {
 			return [];
 		}
 
+		await this.ensureApproximateIndex(providerId);
 		const matches = this.searchRelatedRecords(current.title, queryVector, currentPath, linkedTargets, providerId, Math.max(6, limit))
 			.filter(match => match.score >= Math.max(0.45, this.settings.semanticDisplayThreshold));
 		const relevant = provider.rerank
@@ -466,9 +484,40 @@ export class SemanticIndex {
 			}));
 	}
 
+	getProjectionRegions(): string[] {
+		const provider = this.getActiveProvider();
+		const providerId = provider.id;
+		const modelId = provider.getModelId(this.settings);
+		const regions = new Set<string>();
+		for (const record of this.records.values()) {
+			if (record.embedding && record.embedding.length > 0 && record.providerId === providerId && record.modelId === modelId) {
+				regions.add(deriveRegion(record.path));
+			}
+		}
+		return [...regions].sort((left, right) => left.localeCompare(right));
+	}
+
+	getProjectableNoteCount(region?: string): number {
+		const provider = this.getActiveProvider();
+		const providerId = provider.id;
+		const modelId = provider.getModelId(this.settings);
+		let count = 0;
+		for (const record of this.records.values()) {
+			if (!record.embedding || record.embedding.length === 0 || record.providerId !== providerId || record.modelId !== modelId) {
+				continue;
+			}
+			if (region && deriveRegion(record.path) !== region) {
+				continue;
+			}
+			count += 1;
+		}
+		return count;
+	}
+
 	async buildProjection(
 		dimensions: 2 | 3 = 2,
 		scope: "notes" | "concepts" = "notes",
+		options: { maxPoints?: number; region?: string } = {},
 	): Promise<SemanticProjectionPoint[]> {
 		const provider = this.getActiveProvider();
 		if (provider.id === "local-fallback") return [];
@@ -483,31 +532,48 @@ export class SemanticIndex {
 
 		const providerId = provider.id;
 		const modelId = provider.getModelId(this.settings);
+		const maxPoints = options.maxPoints && options.maxPoints > 0 ? options.maxPoints : undefined;
+		const regionFilter = options.region?.trim() || undefined;
 		const projectable = scope === "concepts"
-			? await this.buildConceptProjectionRecords(provider, providerId, modelId)
-			: [...this.records.values()]
-				.filter((record) => record.embedding && record.embedding.length > 0 && record.providerId === providerId && record.modelId === modelId)
-				.map((record) => ({
-					id: record.path,
-					path: record.path,
-					title: record.title,
-					parentTitle: record.title,
-					kind: "note" as const,
-					tags: record.tags,
-					region: deriveRegion(record.path),
-					embedding: prepareProjectionVector(record.embedding as number[], this.settings.semanticProjectionMetric),
-				}));
+			? await this.buildConceptProjectionRecords(provider, providerId, modelId, maxPoints, regionFilter)
+			: sampleEvenly(
+				[...this.records.values()]
+					.filter((record) =>
+						record.embedding
+						&& record.embedding.length > 0
+						&& record.providerId === providerId
+						&& record.modelId === modelId
+						&& (!regionFilter || deriveRegion(record.path) === regionFilter),
+					)
+					.sort((left, right) => left.path.localeCompare(right.path)),
+				maxPoints,
+			).map((record) => ({
+				id: record.path,
+				path: record.path,
+				title: record.title,
+				parentTitle: record.title,
+				kind: "note" as const,
+				tags: record.tags,
+				region: deriveRegion(record.path),
+				embedding: prepareProjectionVector(record.embedding as number[], this.settings.semanticProjectionMetric),
+			}));
 
 		if (projectable.length < 2) {
 			return [];
 		}
 
-		const { PCA } = await import("ml-pca");
-		const pca = new PCA(projectable.map((item) => item.embedding), {
-			center: true,
-			scale: false,
-		});
-		const output = pca.predict(projectable.map((item) => item.embedding), { nComponents: dimensions }).to2DArray();
+		const vectors = projectable.map((item) => item.embedding);
+		let output: number[][];
+		if (vectors.length > 400) {
+			output = await fastTopKPca(vectors, dimensions);
+		} else {
+			const { PCA } = await import("ml-pca");
+			const pca = new PCA(vectors, {
+				center: true,
+				scale: false,
+			});
+			output = pca.predict(vectors, { nComponents: dimensions }).to2DArray();
+		}
 		return normalizeProjection(output, projectable);
 	}
 
@@ -539,15 +605,19 @@ export class SemanticIndex {
 			return result;
 		}
 		if (this.searchableRecords[0]?.record.modelId !== modelId || this.searchableRecords[0]?.record.providerId !== providerId) {
-			await this.rebuildApproximateIndex(providerId);
+			this.refreshSearchableRecords(providerId);
+			this.approximateIndexDirty = true;
 			if (this.searchableRecords.length === 0) return result;
 		}
-		await this.populateQueryVectors(provider, providerId, modelId, trimmedQueries);
 		const scopedRecords = allowedTargetPaths && allowedTargetPaths.size > 0 && allowedTargetPaths.size <= 128
 			? Array.from(allowedTargetPaths)
 				.map((path) => this.searchableRecordByPath.get(path))
 				.filter((entry): entry is { record: SemanticNoteRecord; embedding: number[] } => Boolean(entry))
 			: null;
+		if (!scopedRecords) {
+			await this.ensureApproximateIndex(providerId);
+		}
+		await this.populateQueryVectors(provider, providerId, modelId, trimmedQueries);
 
 		for (const query of trimmedQueries) {
 			const queryVector = this.queryVectorCache.get(buildQueryVectorCacheKey(providerId, modelId, query));
@@ -714,6 +784,7 @@ export class SemanticIndex {
 		if (this.searchableRecords.length === 0) {
 			return;
 		}
+		await this.ensureApproximateIndex(providerId);
 		await this.populateQueryVectors(provider, providerId, modelId, trimmedQueries);
 
 		for (const query of trimmedQueries) {
@@ -760,8 +831,14 @@ export class SemanticIndex {
 		provider: ReturnType<SemanticProviderRegistry["getById"]>,
 		providerId: string,
 		modelId: string,
+		maxPoints?: number,
+		regionFilter?: string,
 	): Promise<Array<{ id: string; path: string; title: string; parentTitle: string; kind: "concept"; tags: string[]; region: string; embedding: number[] }>> {
-		const conceptTexts = [...this.records.values()]
+		const candidateRecords = [...this.records.values()]
+			.filter((record) => !regionFilter || deriveRegion(record.path) === regionFilter)
+			.sort((left, right) => left.path.localeCompare(right.path));
+		const sampledRecords = maxPoints ? sampleEvenly(candidateRecords, maxPoints) : candidateRecords;
+		const allConcepts = sampledRecords
 			.flatMap((record) => {
 				const labels = uniqueConceptLabels(record);
 				return labels.map((label, index) => ({
@@ -775,6 +852,7 @@ export class SemanticIndex {
 				}));
 			})
 			.filter((entry) => entry.text.length > 0);
+		const conceptTexts = maxPoints ? sampleEvenly(allConcepts, maxPoints) : allConcepts;
 
 		await this.populateQueryVectors(
 			provider,
@@ -910,8 +988,7 @@ export class SemanticIndex {
 	}
 
 
-	private async rebuildApproximateIndex(providerId: string): Promise<void> {
-		this.lexicalIndex.rebuild([...this.records.values()]);
+	private refreshSearchableRecords(providerId: string): void {
 		const modelId = this.registry.getById(providerId).getModelId(this.settings);
 		const records = [...this.records.values()]
 			.filter((record) => record.providerId === providerId && record.modelId === modelId && record.embedding)
@@ -921,6 +998,44 @@ export class SemanticIndex {
 			}));
 		this.searchableRecords = records;
 		this.searchableRecordByPath = new Map(records.map((entry) => [entry.record.path, entry]));
+	}
+
+	private ensureLexicalIndex(): void {
+		if (!this.lexicalIndexDirty) {
+			return;
+		}
+		this.lexicalIndex.rebuild([...this.records.values()]);
+		this.lexicalIndexDirty = false;
+	}
+
+	private async ensureApproximateIndex(providerId: string): Promise<void> {
+		if (!this.approximateIndexDirty && this.approximateIndexProviderId === providerId && this.annIndex) {
+			return;
+		}
+		if (this.approximateIndexBuildPromise) {
+			await this.approximateIndexBuildPromise;
+			if (!this.approximateIndexDirty && this.approximateIndexProviderId === providerId) {
+				return;
+			}
+		}
+		const buildPromise = this.rebuildApproximateIndex(providerId);
+		this.approximateIndexBuildPromise = buildPromise;
+		try {
+			await buildPromise;
+		} finally {
+			if (this.approximateIndexBuildPromise === buildPromise) {
+				this.approximateIndexBuildPromise = null;
+			}
+		}
+	}
+
+	private async rebuildApproximateIndex(providerId: string): Promise<void> {
+		this.lexicalIndex.rebuild([...this.records.values()]);
+		this.lexicalIndexDirty = false;
+		this.refreshSearchableRecords(providerId);
+		this.approximateIndexProviderId = providerId;
+		this.approximateIndexDirty = false;
+		const records = this.searchableRecords;
 		if (records.length === 0) {
 			this.annIndex = null;
 			this.annPathById.clear();
@@ -937,11 +1052,12 @@ export class SemanticIndex {
 		}
 
 		try {
-			const index = new HNSW(16, 200, dimension, "cosine", 64);
-			const annPathById = new Map<number, string>();
 			const passageRecords = records.flatMap(({ record, embedding }) =>
 				(record.passages?.length ? record.passages : [{ embedding }]).map((passage) => ({ record, embedding: passage.embedding })),
 			);
+			const isLarge = passageRecords.length > 2000;
+			const index = new HNSW(isLarge ? 12 : 16, isLarge ? 100 : 200, dimension, "cosine", isLarge ? 48 : 64);
+			const annPathById = new Map<number, string>();
 			await index.buildIndex(passageRecords.map(({ record, embedding }, id) => {
 				annPathById.set(id, record.path);
 				return {
@@ -1060,6 +1176,7 @@ export class SemanticIndex {
 	}
 
 	private searchSparse(query: string, limit: number, allowedTargetPaths?: Set<string>): SemanticQueryMatch[] {
+		this.ensureLexicalIndex();
 		return this.lexicalIndex.search(query, allowedTargetPaths)
 			.filter((match) => !this.isExcludedTarget(match.path))
 			.slice(0, limit)
@@ -1423,4 +1540,127 @@ function capitalizeWord(word: string): string {
 		return word;
 	}
 	return word.charAt(0).toUpperCase() + word.slice(1);
+}
+
+function sampleEvenly<T>(items: T[], maxCount?: number): T[] {
+	if (!maxCount || items.length <= maxCount) {
+		return items;
+	}
+	const sampled: T[] = [];
+	const step = items.length / maxCount;
+	for (let index = 0; index < maxCount; index += 1) {
+		const item = items[Math.floor(index * step)];
+		if (item !== undefined) {
+			sampled.push(item);
+		}
+	}
+	return sampled;
+}
+
+async function fastTopKPca(vectors: number[][], componentsCount: number): Promise<number[][]> {
+	const n = vectors.length;
+	const d = vectors[0]?.length ?? 0;
+	if (n === 0 || d === 0) {
+		return [];
+	}
+
+	const mean = new Float64Array(d);
+	for (let i = 0; i < n; i += 1) {
+		const row = vectors[i];
+		if (!row) {
+			continue;
+		}
+		for (let j = 0; j < d; j += 1) {
+			mean[j] = (mean[j] ?? 0) + (row[j] ?? 0);
+		}
+	}
+	for (let j = 0; j < d; j += 1) {
+		mean[j] = (mean[j] ?? 0) / n;
+	}
+
+	const centered = new Float32Array(n * d);
+	for (let i = 0; i < n; i += 1) {
+		const row = vectors[i];
+		if (!row) {
+			continue;
+		}
+		const base = i * d;
+		for (let j = 0; j < d; j += 1) {
+			centered[base + j] = (row[j] ?? 0) - (mean[j] ?? 0);
+		}
+	}
+
+	const components: Float64Array[] = [];
+	const scores = new Float64Array(n);
+	const orthogonalize = (vec: Float64Array): void => {
+		for (const prev of components) {
+			let dot = 0;
+			for (let j = 0; j < d; j += 1) {
+				dot += (vec[j] ?? 0) * (prev[j] ?? 0);
+			}
+			for (let j = 0; j < d; j += 1) {
+				vec[j] = (vec[j] ?? 0) - dot * (prev[j] ?? 0);
+			}
+		}
+		let norm = 0;
+		for (let j = 0; j < d; j += 1) {
+			const val = vec[j] ?? 0;
+			norm += val * val;
+		}
+		const scale = Math.sqrt(norm) || 1;
+		for (let j = 0; j < d; j += 1) {
+			vec[j] = (vec[j] ?? 0) / scale;
+		}
+	};
+
+	for (let comp = 0; comp < componentsCount; comp += 1) {
+		const v = new Float64Array(d);
+		for (let j = 0; j < d; j += 1) {
+			v[j] = Math.sin((comp + 1) * 1.6180339 + (j + 1) * 0.7548776);
+		}
+		orthogonalize(v);
+
+		for (let iter = 0; iter < 12; iter += 1) {
+			for (let i = 0; i < n; i += 1) {
+				const base = i * d;
+				let sum = 0;
+				for (let j = 0; j < d; j += 1) {
+					sum += (centered[base + j] ?? 0) * (v[j] ?? 0);
+				}
+				scores[i] = sum;
+			}
+			v.fill(0);
+			for (let i = 0; i < n; i += 1) {
+				const s = scores[i] ?? 0;
+				const base = i * d;
+				for (let j = 0; j < d; j += 1) {
+					v[j] = (v[j] ?? 0) + (centered[base + j] ?? 0) * s;
+				}
+			}
+			orthogonalize(v);
+		}
+
+		components.push(v);
+		await new Promise<void>((resolve) => {
+			setTimeout(resolve, 0);
+		});
+	}
+
+	const output: number[][] = new Array<number[]>(n);
+	for (let i = 0; i < n; i += 1) {
+		const base = i * d;
+		const coords = new Array<number>(componentsCount);
+		for (let c = 0; c < componentsCount; c += 1) {
+			const comp = components[c];
+			let sum = 0;
+			if (comp) {
+				for (let j = 0; j < d; j += 1) {
+					sum += (centered[base + j] ?? 0) * (comp[j] ?? 0);
+				}
+			}
+			coords[c] = sum;
+		}
+		output[i] = coords;
+	}
+	return output;
 }

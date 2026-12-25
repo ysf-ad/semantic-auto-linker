@@ -710,7 +710,9 @@ function extractExistingTargets(source: string): string[] {
 }
 
 export function buildReplacement(targetLink: string, targetTitle: string, matchedText: string): string {
-	if (normalizeText(matchedText) === normalizeText(targetTitle)) {
+	const linkBasename = targetLink.split("/").pop() ?? targetLink;
+	if (normalizeText(matchedText) === normalizeText(targetTitle)
+		&& normalizeText(linkBasename) === normalizeText(targetTitle)) {
 		return `[[${targetTitle}]]`;
 	}
 	return `[[${targetLink}|${matchedText}]]`;

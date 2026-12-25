@@ -5,6 +5,8 @@ import type { GraphEdge, GraphNode, VaultAnalysisResult } from "./types";
 
 type GraphMode = "before" | "after";
 
+const MAX_GRAPH_PREVIEW_NODES = 1200;
+
 interface ForceNode extends NodeObject {
 	id: string;
 	label: string;
@@ -197,7 +199,7 @@ export class GraphPreviewPanel {
 			this.graph.d3ReheatSimulation();
 		}
 
-		renderStats(this.statsEl, this.analysis, this.mode, data.links.length);
+		renderStats(this.statsEl, this.analysis, this.mode, data.nodes.length, data.links.length);
 		renderTopList(this.topListEl, this.analysis.graphPreview.nodes, this.mode);
 		if (options.refit && options.preserveLayout) {
 			if (this.fitTimeoutHandle !== null) {
@@ -261,7 +263,16 @@ function buildForceGraphData(
 	edges: GraphEdge[],
 	positionCache: Map<string, ForceNode>,
 ): { nodes: ForceNode[]; links: ForceLink[] } {
-	const nodeIds = new Set(nodes.map((node) => node.id));
+	const visibleNodes = nodes.length <= MAX_GRAPH_PREVIEW_NODES
+		? nodes
+		: [...nodes]
+			.sort((left, right) =>
+				Number(right.degreeAfter > right.degreeBefore) - Number(left.degreeAfter > left.degreeBefore)
+				|| right.degreeAfter - left.degreeAfter
+				|| left.label.localeCompare(right.label),
+			)
+			.slice(0, MAX_GRAPH_PREVIEW_NODES);
+	const nodeIds = new Set(visibleNodes.map((node) => node.id));
 	const visibleEdges = edges
 		.map((edge) => ({
 			...edge,
@@ -269,9 +280,9 @@ function buildForceGraphData(
 			target: getEndpointId(edge.target),
 		}))
 		.filter((edge) => nodeIds.has(edge.source) && nodeIds.has(edge.target));
-	const communityByNode = assignCommunities(nodes, visibleEdges);
+	const communityByNode = assignCommunities(visibleNodes, visibleEdges);
 	return {
-		nodes: nodes.map((node) => ({
+		nodes: visibleNodes.map((node) => ({
 			id: node.id,
 			label: node.label,
 			degreeBefore: node.degreeBefore,
@@ -446,12 +457,17 @@ function getNodePositions(nodes: ForceNode[]): Map<string, ForceNode> {
 	return new Map(nodes.map((node) => [node.id, node]));
 }
 
-function renderStats(containerEl: HTMLElement, analysis: VaultAnalysisResult, mode: GraphMode, edgeCount: number): void {
+function renderStats(containerEl: HTMLElement, analysis: VaultAnalysisResult, mode: GraphMode, visibleNodeCount: number, edgeCount: number): void {
 	containerEl.empty();
 	const title = containerEl.createDiv({ cls: "semantic-auto-linker-graph-summary-title" });
 	setIcon(title.createSpan({ cls: "semantic-auto-linker-graph-summary-icon" }), mode === "before" ? "git-branch" : "sparkles");
 	title.createSpan({ text: mode === "before" ? "Current graph" : "Projected graph" });
-	containerEl.createDiv({ text: `Notes: ${analysis.graphPreview.nodes.length}` });
+	const totalNodes = analysis.graphPreview.nodes.length;
+	containerEl.createDiv({
+		text: visibleNodeCount < totalNodes
+			? `Notes: ${visibleNodeCount} of ${totalNodes} (capped for speed)`
+			: `Notes: ${totalNodes}`,
+	});
 	containerEl.createDiv({ text: `Visible edges: ${edgeCount}` });
 	containerEl.createDiv({ text: `Existing links: ${analysis.graphMetrics.existingLinkCount}` });
 	containerEl.createDiv({ text: `Added links: ${analysis.graphMetrics.projectedAddedLinks}` });

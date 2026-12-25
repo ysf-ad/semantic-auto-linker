@@ -9,6 +9,9 @@ type ProjectionDimensions = 2 | 3;
 type ProjectionScope = "notes" | "concepts";
 type ColorMode = "semantic" | "location" | "none";
 
+const MAX_EXPLORER_POINTS = 1500;
+const MAX_VISIBLE_LABELS = 60;
+
 interface ExplorerNode extends NodeObject {
 	id: string;
 	label: string;
@@ -38,6 +41,8 @@ export class EmbeddingExplorerModal extends Modal {
 	private projectionScope: ProjectionScope = "notes";
 	private dimensions: ProjectionDimensions = 3;
 	private colorMode: ColorMode = "semantic";
+	private selectedRegion = "";
+	private totalProjectableCount = 0;
 	private graphHostEl: HTMLElement | null = null;
 	private labelLayerEl: HTMLElement | null = null;
 	private projectionSettingsEl: HTMLDetailsElement | null = null;
@@ -46,8 +51,7 @@ export class EmbeddingExplorerModal extends Modal {
 	private resizeObserver: ResizeObserver | null = null;
 	private points: SemanticProjectionPoint[] = [];
 	private currentNodes: ExplorerNode[] = [];
-	private currentNodeById = new Map<string, ExplorerNode>();
-	private labelElements = new Map<string, HTMLElement>();
+	private labelPool: HTMLElement[] = [];
 	private lastLabelCameraKey = "";
 	private labelFrame = 0;
 	private renderFitTimeoutHandle: number | null = null;
@@ -98,6 +102,16 @@ export class EmbeddingExplorerModal extends Modal {
 			this.colorMode = value as ColorMode;
 			this.renderGraph();
 		});
+		const regions = this.semanticIndex.getProjectionRegions();
+		if (regions.length > 1) {
+			this.createSelectControl(toolbar, "Folder", this.selectedRegion, [
+				{ value: "", label: "All folders" },
+				...regions.map((region) => ({ value: region, label: region })),
+			], async (value) => {
+				this.selectedRegion = value;
+				await this.refreshProjection(false);
+			});
+		}
 		const fitButton = toolbar.createEl("button", { text: "Fit view" });
 		fitButton.onclick = () => this.fitCloser(300);
 		const refreshButton = toolbar.createEl("button", { text: "Refresh projection" });
@@ -170,8 +184,7 @@ export class EmbeddingExplorerModal extends Modal {
 		this.graph?._destructor();
 		this.graph = null;
 		this.disposeThreeResources();
-		this.labelElements.clear();
-		this.currentNodeById.clear();
+		this.labelPool = [];
 		this.lastLabelCameraKey = "";
 		this.labelLayerEl = null;
 		this.loadingOverlayEl = null;
@@ -230,7 +243,11 @@ export class EmbeddingExplorerModal extends Modal {
 		const runId = ++this.projectionRunId;
 		this.setProjectionLoading(true, "Computing PCA projection...");
 		try {
-			const points = await this.semanticIndex.buildProjection(this.dimensions, this.projectionScope);
+			this.totalProjectableCount = this.semanticIndex.getProjectableNoteCount(this.selectedRegion || undefined);
+			const points = await this.semanticIndex.buildProjection(this.dimensions, this.projectionScope, {
+				maxPoints: MAX_EXPLORER_POINTS,
+				region: this.selectedRegion || undefined,
+			});
 			if (runId !== this.projectionRunId) {
 				return;
 			}
@@ -280,7 +297,6 @@ export class EmbeddingExplorerModal extends Modal {
 		const nodes = buildExplorerNodes(this.points, this.colorMode);
 		const links = buildNeighborLinks(this.points, 3);
 		this.currentNodes = nodes;
-		this.currentNodeById = new Map(nodes.map((node) => [node.id, node]));
 		this.lastLabelCameraKey = "";
 
 		this.graph
@@ -289,8 +305,11 @@ export class EmbeddingExplorerModal extends Modal {
 			.numDimensions(this.dimensions)
 			.graphData({ nodes, links });
 
+		const sampledCopy = this.projectionScope === "notes" && this.totalProjectableCount > this.points.length
+			? `Showing ${this.points.length} of ${this.totalProjectableCount} notes (sampled for speed; pick a folder to focus).`
+			: `${this.points.length} ${this.projectionScope} projected with PCA in ${this.dimensions}D. Click a node to open the note.`;
 		this.summaryEl.createDiv({
-			text: `${this.points.length} ${this.projectionScope} projected with PCA in ${this.dimensions}D. Click a node to open the note.`,
+			text: sampledCopy,
 			cls: "semantic-auto-linker-embedding-summary-main",
 		});
 		this.summaryEl.createDiv({ text: `${links.length} neighborhood links` });
@@ -380,20 +399,19 @@ export class EmbeddingExplorerModal extends Modal {
 			return;
 		}
 		this.labelLayerEl.empty();
-		this.labelElements.clear();
-		for (const node of this.currentNodes) {
+		this.labelPool = [];
+		const poolSize = Math.min(MAX_VISIBLE_LABELS, this.currentNodes.length);
+		for (let index = 0; index < poolSize; index += 1) {
 			const labelEl = this.labelLayerEl.createDiv({ cls: "semantic-auto-linker-embedding-label" });
-			labelEl.dataset.nodeId = node.id;
-			labelEl.setText(this.projectionScope === "notes" ? node.label : `${node.label} | ${node.parentTitle}`);
-			labelEl.setAttribute("title", this.projectionScope === "notes" ? node.label : `${node.label} · ${node.parentTitle}`);
-			this.labelElements.set(node.id, labelEl);
+			labelEl.setCssProps({ opacity: "0" });
+			this.labelPool.push(labelEl);
 		}
 		this.lastLabelCameraKey = "";
 		this.updateLabelPositions();
 	}
 
 	private updateLabelPositions(): void {
-		if (!this.graph || !this.graphHostEl || !this.labelLayerEl || this.labelElements.size === 0) {
+		if (!this.graph || !this.graphHostEl || !this.labelLayerEl || this.labelPool.length === 0 || this.currentNodes.length === 0) {
 			return;
 		}
 		const width = this.graphHostEl.clientWidth;
@@ -413,10 +431,10 @@ export class EmbeddingExplorerModal extends Modal {
 		const maxDistanceSq = maxDistance * maxDistance;
 		const safeLabelDistance = Math.max(1, labelDistance);
 
-		for (const [nodeId, labelEl] of this.labelElements) {
-			const node = this.currentNodeById.get(nodeId);
+		const nearest: Array<{ node: ExplorerNode; distSq: number }> = [];
+		for (let index = 0; index < this.currentNodes.length; index += 1) {
+			const node = this.currentNodes[index];
 			if (!node) {
-				labelEl.setCssProps({ opacity: "0" });
 				continue;
 			}
 			const dx = (node.x ?? 0) - camX;
@@ -424,9 +442,19 @@ export class EmbeddingExplorerModal extends Modal {
 			const dz = (node.z ?? 0) - camZ;
 			const distSq = dx * dx + dy * dy + dz * dz;
 			if (distSq > maxDistanceSq) {
-				labelEl.setCssProps({ opacity: "0" });
 				continue;
 			}
+			nearest.push({ node, distSq });
+		}
+		nearest.sort((left, right) => left.distSq - right.distSq);
+
+		let poolIndex = 0;
+		for (let index = 0; index < nearest.length && poolIndex < this.labelPool.length; index += 1) {
+			const entry = nearest[index];
+			if (!entry) {
+				continue;
+			}
+			const { node, distSq } = entry;
 			const coords = this.graph.graph2ScreenCoords(node.x ?? 0, (node.y ?? 0) + 6, node.z ?? 0);
 			const visible = Number.isFinite(coords.x)
 				&& Number.isFinite(coords.y)
@@ -435,8 +463,17 @@ export class EmbeddingExplorerModal extends Modal {
 				&& coords.y >= 0
 				&& coords.y <= height;
 			if (!visible) {
-				labelEl.setCssProps({ opacity: "0" });
 				continue;
+			}
+			const labelEl = this.labelPool[poolIndex];
+			if (!labelEl) {
+				break;
+			}
+			poolIndex += 1;
+			const labelText = this.projectionScope === "notes" ? node.label : `${node.label} | ${node.parentTitle}`;
+			if (labelEl.dataset.nodeId !== node.id) {
+				labelEl.dataset.nodeId = node.id;
+				labelEl.setText(labelText);
 			}
 			const nodeDistance = Math.sqrt(distSq);
 			const normalizedDistance = Math.min(1.2, nodeDistance / safeLabelDistance);
@@ -444,6 +481,13 @@ export class EmbeddingExplorerModal extends Modal {
 			const scale = Math.max(0.62, 1.04 - (normalizedDistance * 0.34));
 			labelEl.setCssProps({ opacity: opacity.toFixed(3) });
 			labelEl.style.transform = `translate(${coords.x}px, ${coords.y - 14}px) translate(-50%, -100%) scale(${scale.toFixed(3)})`;
+		}
+
+		for (let index = poolIndex; index < this.labelPool.length; index += 1) {
+			const labelEl = this.labelPool[index];
+			if (labelEl) {
+				labelEl.setCssProps({ opacity: "0" });
+			}
 		}
 	}
 
@@ -500,46 +544,83 @@ function buildExplorerNodes(points: SemanticProjectionPoint[], colorMode: ColorM
 	});
 }
 
-function buildNeighborLinks(points: SemanticProjectionPoint[], neighborCount: number): ExplorerLink[] {
+export function buildNeighborLinks(points: SemanticProjectionPoint[], neighborCount: number): ExplorerLink[] {
 	const links = new Map<string, ExplorerLink>();
+	const count = points.length;
+	if (count < 2 || neighborCount <= 0) {
+		return [];
+	}
 
-	for (let index = 0; index < points.length; index += 1) {
+	const k = Math.min(neighborCount, count - 1);
+	const bestIndices = new Int32Array(k);
+	const bestDistSq = new Float64Array(k);
+
+	for (let index = 0; index < count; index += 1) {
 		const point = points[index];
 		if (!point) {
 			continue;
 		}
-		const nearest = points
-			.map((candidate, candidateIndex) => ({
-				candidate,
-				candidateIndex,
-				distance: candidateIndex === index ? Number.POSITIVE_INFINITY : distanceBetween(point, candidate),
-			}))
-			.filter((entry) => Number.isFinite(entry.distance))
-			.sort((left, right) => left.distance - right.distance)
-			.slice(0, neighborCount);
+		bestIndices.fill(-1);
+		bestDistSq.fill(Number.POSITIVE_INFINITY);
+		let worstSlot = 0;
+		let worstDistSq = Number.POSITIVE_INFINITY;
 
-		for (const entry of nearest) {
+		const px = point.x;
+		const py = point.y;
+		const pz = point.z;
+
+		for (let candidateIndex = 0; candidateIndex < count; candidateIndex += 1) {
+			if (candidateIndex === index) {
+				continue;
+			}
+			const candidate = points[candidateIndex];
+			if (!candidate) {
+				continue;
+			}
+			const dx = px - candidate.x;
+			const dy = py - candidate.y;
+			const dz = pz - candidate.z;
+			const distSq = dx * dx + dy * dy + dz * dz;
+			if (distSq >= worstDistSq) {
+				continue;
+			}
+			bestIndices[worstSlot] = candidateIndex;
+			bestDistSq[worstSlot] = distSq;
+			worstSlot = 0;
+			worstDistSq = bestDistSq[0] ?? Number.POSITIVE_INFINITY;
+			for (let slot = 1; slot < k; slot += 1) {
+				const slotDist = bestDistSq[slot] ?? Number.POSITIVE_INFINITY;
+				if (slotDist > worstDistSq) {
+					worstDistSq = slotDist;
+					worstSlot = slot;
+				}
+			}
+		}
+
+		for (let slot = 0; slot < k; slot += 1) {
+			const targetIndex = bestIndices[slot] ?? -1;
+			if (targetIndex < 0) {
+				continue;
+			}
+			const targetPoint = points[targetIndex];
+			if (!targetPoint) {
+				continue;
+			}
 			const source = point.id;
-			const target = entry.candidate.id;
-			const edgeId = [source, target].sort().join("::");
+			const target = targetPoint.id;
+			const edgeId = source < target ? `${source}::${target}` : `${target}::${source}`;
 			if (!links.has(edgeId)) {
+				const distance = Math.sqrt(bestDistSq[slot] ?? 0);
 				links.set(edgeId, {
 					source,
 					target,
-					weight: 1 / (1 + entry.distance),
+					weight: 1 / (1 + distance),
 				});
 			}
 		}
 	}
 
 	return [...links.values()];
-}
-
-function distanceBetween(left: SemanticProjectionPoint, right: SemanticProjectionPoint): number {
-	const dx = left.x - right.x;
-	const dy = left.y - right.y;
-	const dz = left.z - right.z;
-	return Math.sqrt(dx * dx + dy * dy + dz * dz);
 }
 
 function colorForRegion(region: string): string {

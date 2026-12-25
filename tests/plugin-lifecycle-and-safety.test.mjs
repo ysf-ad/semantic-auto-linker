@@ -139,6 +139,10 @@ const { upsertSeeAlsoSection } = await jiti.import("../src/footer.ts");
 const { VaultLinkModeModal } = await jiti.import("../src/review-modal.ts");
 const { SemanticIndex } = await jiti.import("../src/semantic-index.ts");
 const { DEFAULT_SETTINGS } = await jiti.import("../src/settings.ts");
+const { VaultIndex } = await jiti.import("../src/vault-index.ts");
+const { buildReplacement } = await jiti.import("../src/matcher.ts");
+const { buildNeighborLinks } = await jiti.import("../src/embedding-explorer-modal.ts");
+const { analyzeEntireVault } = await jiti.import("../src/vault-analysis.ts");
 
 test.after(() => {
 	fs.rmSync(mockObsidianPath, { force: true });
@@ -271,4 +275,109 @@ test("production bundle contains at most one Three.js instance check", () => {
 	const bundle = fs.readFileSync(bundlePath, "utf8");
 	const matches = bundle.match(/Multiple instances of Three\.js/g) ?? [];
 	assert.ok(matches.length <= 1, `Expected <= 1 Three.js instance in main.js, found ${matches.length}`);
+});
+
+test("UUID-named notes with frontmatter.title resolve human title and emit safe piped wikilinks", async () => {
+	const uuidFile = { path: "notes/550e8400-e29b-41d4-a716-446655440000.md", basename: "550e8400-e29b-41d4-a716-446655440000", stat: { mtime: 100, size: 50 } };
+	const app = {
+		vault: { getMarkdownFiles: () => [uuidFile] },
+		metadataCache: {
+			getFileCache: () => ({ frontmatter: { title: "Graph Algorithms" } }),
+		},
+	};
+	const vaultIndex = new VaultIndex(app, cloneDefaultSettings());
+	await vaultIndex.rebuild();
+	const record = vaultIndex.getByPath(uuidFile.path);
+	assert.equal(record?.title, "Graph Algorithms");
+	assert.equal(
+		buildReplacement(record.linkTarget, record.title, "Graph Algorithms"),
+		"[[notes/550e8400-e29b-41d4-a716-446655440000|Graph Algorithms]]",
+	);
+	assert.equal(
+		buildReplacement("Research/Graph Algorithms", "Graph Algorithms", "Graph Algorithms"),
+		"[[Graph Algorithms]]",
+	);
+});
+
+test("large 9k-note vault hydrates lazily and projects 3D PCA + neighbor links without freezing", async () => {
+	const noteCount = 9000;
+	const dim = 384;
+	const notes = new Array(noteCount);
+	const cache = Object.create(null);
+	const baseVec = new Array(dim);
+	for (let j = 0; j < dim; j += 1) {
+		baseVec[j] = Math.cos(j * 0.17) * 0.25;
+	}
+	for (let i = 0; i < noteCount; i += 1) {
+		const folder = `Folder${i % 6}`;
+		const p = `${folder}/uuid-${i}.md`;
+		notes[i] = {
+			file: { path: p, basename: `uuid-${i}`, stat: { mtime: 1000, size: 200 } },
+			path: p,
+			linkTarget: p.replace(/\.md$/, ""),
+			title: `Note Title ${i}`,
+			aliases: [],
+			normalizedTitle: `note title ${i}`,
+			titleTokens: ["note", "title", String(i)],
+			lookupKeys: [`note title ${i}`],
+			tags: [],
+		};
+		const emb = baseVec.slice();
+		emb[i % dim] += 0.5;
+		emb[(i * 7) % dim] -= 0.3;
+		cache[p] = {
+			path: p,
+			providerId: "transformers",
+			modelId: "test-384",
+			mtime: 1000,
+			sourceText: `Note Title ${i}\nBody`,
+			summary: "Body",
+			embedding: emb,
+			updatedAt: 1000,
+		};
+	}
+
+	const vaultIndex = { getAll: () => notes, size: noteCount };
+	const provider = {
+		id: "transformers",
+		label: "Test",
+		getModelId: () => "test-384",
+		checkAvailability: async () => ({ available: true, reason: null }),
+		embed: async () => baseVec,
+	};
+	const registry = { getById: () => provider, dispose() {} };
+	const index = new SemanticIndex({ vault: {} }, vaultIndex, registry, cloneDefaultSettings(), cache);
+
+	const hydrateStart = performance.now();
+	await index.hydrateFromCache();
+	const hydrateMs = performance.now() - hydrateStart;
+	assert.ok(hydrateMs < 1500, `Expected lazy 9k hydrateFromCache < 1500ms, got ${hydrateMs.toFixed(1)}ms`);
+	assert.equal(index.getProjectableNoteCount(), noteCount);
+	assert.equal(index.getProjectionRegions().length, 6);
+
+	const pcaStart = performance.now();
+	const points = await index.buildProjection(3, "notes", { maxPoints: 1500 });
+	const pcaMs = performance.now() - pcaStart;
+	assert.equal(points.length, 1500);
+	assert.ok(pcaMs < 3000, `Expected 9k->1500 sampled 3D PCA < 3000ms, got ${pcaMs.toFixed(1)}ms`);
+
+	const linkStart = performance.now();
+	const links = buildNeighborLinks(points, 3);
+	const linkMs = performance.now() - linkStart;
+	assert.ok(links.length > 0);
+	assert.ok(linkMs < 1000, `Expected 1500-point buildNeighborLinks < 1000ms, got ${linkMs.toFixed(1)}ms`);
+
+	const folderPoints = await index.buildProjection(3, "notes", { maxPoints: 1500, region: "Folder0" });
+	assert.equal(folderPoints.length, 1500);
+	assert.ok(folderPoints.every((point) => point.region === "Folder0"));
+});
+
+test("analyzeEntireVault respects AbortSignal cancellation", async () => {
+	const controller = new AbortController();
+	controller.abort();
+	const vaultIndex = { getAll: () => [], size: 0 };
+	await assert.rejects(
+		() => analyzeEntireVault(vaultIndex, cloneDefaultSettings(), { getStatus: () => ({ providerId: "none" }) }, async () => "", undefined, controller.signal),
+		/cancelled/i,
+	);
 });

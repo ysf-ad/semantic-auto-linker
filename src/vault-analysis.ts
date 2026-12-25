@@ -23,7 +23,9 @@ export async function analyzeEntireVault(
 	semanticIndex: SemanticIndex,
 	readFile: (record: NoteRecord) => Promise<string>,
 	onProgress?: (progress: VaultAnalysisRunProgress) => void | Promise<void>,
+	signal?: AbortSignal,
 ): Promise<VaultAnalysisResult> {
+	throwIfAborted(signal);
 	const records = index.getAll();
 	const sourceRecords = records.filter(isWholeVaultSourceCandidate);
 	const providerId = settings.semanticMode ? semanticIndex.getStatus().providerId : "none";
@@ -36,9 +38,11 @@ export async function analyzeEntireVault(
 	let readCount = 0;
 	let lastReadProgressAt = 0;
 	const sourceResults = await mapWithConcurrency(sourceRecords, getReadConcurrency(sourceRecords.length), async (record) => {
+		throwIfAborted(signal);
 		const source = await readFileWithTimeout(readFile, record);
 		return source === null ? null : { record, source };
 	}, async () => {
+		throwIfAborted(signal);
 		readCount += 1;
 		if (shouldEmitProgress(readCount, sourceRecords.length, lastReadProgressAt, 150)) {
 			lastReadProgressAt = Date.now();
@@ -48,6 +52,9 @@ export async function analyzeEntireVault(
 				total: sourceRecords.length,
 				message: `Read ${readCount}/${sourceRecords.length} note${sourceRecords.length === 1 ? "" : "s"}.`,
 			});
+		}
+		if (readCount % 50 === 0) {
+			await yieldToUi();
 		}
 	});
 	const sources = sourceResults.filter((entry): entry is { record: NoteRecord; source: string } => entry !== null);
@@ -99,10 +106,12 @@ export async function analyzeEntireVault(
 			}
 		}
 	}
-	await mapWithConcurrency(sources, analysisConcurrency, async ({ record, source }) =>
-		await analyzeNoteContent(record, source, index, settings, semanticIndex, undefined, matchingContext),
-		async (analysis) => {
-			analyzedCount += 1;
+	await mapWithConcurrency(sources, analysisConcurrency, async ({ record, source }) => {
+		throwIfAborted(signal);
+		return await analyzeNoteContent(record, source, index, settings, semanticIndex, undefined, matchingContext);
+	}, async (analysis) => {
+		throwIfAborted(signal);
+		analyzedCount += 1;
 			if (analysis.suggestions.length > 0) {
 				analysisResult.results.push(analysis);
 			}
@@ -175,6 +184,12 @@ async function readFileWithTimeout(
 	}
 }
 
+function throwIfAborted(signal?: AbortSignal): void {
+	if (signal?.aborted) {
+		throw new Error("Whole-vault analysis was cancelled.");
+	}
+}
+
 function yieldToUi(): Promise<void> {
 	return new Promise((resolve) => {
 		setTimeout(resolve, 0);
@@ -184,7 +199,7 @@ function yieldToUi(): Promise<void> {
 function shouldYieldDuringAnalysis(current: number, total: number): boolean {
 	return current === total
 		|| current <= 3
-		|| current % (total >= 2000 ? 50 : 25) === 0;
+		|| current % (total >= 2000 ? 20 : 25) === 0;
 }
 
 function getReadConcurrency(noteCount: number): number {

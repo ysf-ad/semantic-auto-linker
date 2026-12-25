@@ -6,7 +6,7 @@ import { normalizePathToLink, normalizeText, tokenize, uniqueStrings } from "./t
 type AliasCache = {
 	aliases?: string | string[];
 	tags?: Array<{ tag: string }>;
-	frontmatter?: { aliases?: string | string[]; tags?: string | string[]; "excalidraw-plugin"?: unknown };
+	frontmatter?: { title?: unknown; aliases?: string | string[]; tags?: string | string[]; "excalidraw-plugin"?: unknown };
 };
 
 export class VaultIndex {
@@ -118,7 +118,9 @@ export class VaultIndex {
 			...(cache?.tags ?? []).map((tag) => tag.tag),
 			...parseAliases(cache?.frontmatter?.tags),
 		]);
-		const title = file.basename;
+		const rawFrontmatterTitle = cache?.frontmatter?.title;
+		const frontmatterTitle = typeof rawFrontmatterTitle === "string" ? rawFrontmatterTitle.trim() : "";
+		const title = frontmatterTitle || file.basename;
 		const lookupKeys = uniqueStrings([title, ...aliases].map(normalizeText).filter(Boolean));
 
 		return {

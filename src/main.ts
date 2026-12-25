@@ -17,7 +17,7 @@ import type {
 	VaultAnalysisRunProgress,
 	VaultAnalysisResult,
 } from "./types";
-import { analyzeNoteContent, applySuggestionsToSource } from "./matcher";
+import { analyzeNoteContent, applySuggestionsToSource, buildAnalysisMatchingContext, type AnalysisMatchingContext } from "./matcher";
 import { buildSeeAlsoSuggestions, upsertSeeAlsoSection } from "./footer";
 import { LinkReviewModal, RelatedNotesModal, ReviewInsertionMode, VaultLinkModeModal, VaultReviewModal, type VaultLinkModeChoice } from "./review-modal";
 import { VaultIndex } from "./vault-index";
@@ -61,6 +61,8 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 	private lastSidebarCursorKey: string | null = null;
 	private lastKnownEditorPath: string | null = null;
 	private sidebarAnalysisCache: { key: string; analysis: AnalysisResult } | null = null;
+	private cachedMatchingContext: { key: string; context: AnalysisMatchingContext } | null = null;
+	private vaultAnalysisAbortController: AbortController | null = null;
 	private unloaded = false;
 	private dataReadyPromise: Promise<void> | null = null;
 
@@ -109,7 +111,10 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 		this.unloaded = true;
 		this.indexReady = false;
 		this.sidebarAnalysisCache = null;
+		this.cachedMatchingContext = null;
 		this.pendingLiveSemanticRefresh = null;
+		this.vaultAnalysisAbortController?.abort();
+		this.vaultAnalysisAbortController = null;
 		this.clearPendingTimers();
 		this.activeVaultReviewModal?.close();
 		this.activeVaultReviewModal = null;
@@ -145,6 +150,7 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 		this.index.updateSettings(this.settings);
 		this.semanticIndex.updateSettings(this.settings);
 		this.sidebarAnalysisCache = null;
+		this.cachedMatchingContext = null;
 		this.schedulePluginDataSave();
 		this.scheduleViewRefresh();
 		return Promise.resolve();
@@ -171,6 +177,8 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 			return;
 		}
 		this.indexReady = true;
+		this.cachedMatchingContext = null;
+		this.sidebarAnalysisCache = null;
 		this.bumpVaultRevision();
 		if (successMessage) {
 			new Notice(`${successMessage} (${this.index.size} notes)`);
@@ -310,7 +318,7 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 		if (this.sidebarAnalysisCache?.key === cacheKey) {
 			analysis = this.sidebarAnalysisCache.analysis;
 		} else {
-			analysis = await analyzeNoteContent(record, source, this.index, this.settings, this.semanticIndex);
+			analysis = await analyzeNoteContent(record, source, this.index, this.settings, this.semanticIndex, undefined, this.getSharedMatchingContext());
 			this.sidebarAnalysisCache = { key: cacheKey, analysis };
 		}
 		const suggestions = [...analysis.suggestions]
@@ -359,7 +367,7 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 
 		await this.ensureIndex();
 		const record = this.requireRecord(file);
-		const analysis = await analyzeNoteContent(record, source, this.index, this.settings, this.semanticIndex);
+		const analysis = await analyzeNoteContent(record, source, this.index, this.settings, this.semanticIndex, undefined, this.getSharedMatchingContext());
 		const freshSuggestion = analysis.suggestions.find((candidate) =>
 			candidate.targetPath === suggestion.targetPath
 			&& candidate.matchedText === suggestion.matchedText
@@ -710,7 +718,7 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 		await this.ensureIndex();
 		const source = await this.app.vault.read(file);
 		const record = this.requireRecord(file);
-		const analysis = await analyzeNoteContent(record, source, this.index, this.settings, this.semanticIndex);
+		const analysis = await analyzeNoteContent(record, source, this.index, this.settings, this.semanticIndex, undefined, this.getSharedMatchingContext());
 
 		new LinkReviewModal(this.app, analysis, this.settings, async ({ suggestions, mode, useDisplayTitle }) => {
 			await this.applyAnalysis(analysis, suggestions, undefined, mode, useDisplayTitle);
@@ -735,7 +743,7 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 		}
 
 		const record = this.requireRecord(file);
-		const analysis = await analyzeNoteContent(record, source, this.index, this.settings, this.semanticIndex, selection);
+		const analysis = await analyzeNoteContent(record, source, this.index, this.settings, this.semanticIndex, selection, this.getSharedMatchingContext());
 
 		new LinkReviewModal(this.app, analysis, this.settings, async ({ suggestions, mode, useDisplayTitle }) => {
 			await this.applyAnalysis(analysis, suggestions, editor, mode, useDisplayTitle);
@@ -998,9 +1006,28 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 	private async handleVaultMutation(action: () => Promise<void>): Promise<void> {
 		await action();
 		this.sidebarAnalysisCache = null;
+		this.cachedMatchingContext = null;
 		this.bumpVaultRevision();
 		this.schedulePluginDataSave();
 		this.scheduleViewRefresh();
+	}
+
+	private getSharedMatchingContext(): AnalysisMatchingContext {
+		const key = [
+			this.vaultRevision,
+			this.settings.enableExactMatching,
+			this.settings.enableAliasMatching,
+			this.settings.skipStructuralTargets,
+			(this.settings.excludedTargetFiles ?? []).join(","),
+			(this.settings.excludedTargetPatterns ?? []).join(","),
+			(this.settings.structuralTargetPatterns ?? []).join(","),
+		].join("|");
+		if (this.cachedMatchingContext?.key === key) {
+			return this.cachedMatchingContext.context;
+		}
+		const context = buildAnalysisMatchingContext(this.index, this.settings);
+		this.cachedMatchingContext = { key, context };
+		return context;
 	}
 
 	private bumpVaultRevision(): void {
@@ -1120,6 +1147,10 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 			error: null,
 		});
 
+		this.vaultAnalysisAbortController?.abort();
+		const abortController = new AbortController();
+		this.vaultAnalysisAbortController = abortController;
+
 		try {
 			const analysis = await analyzeEntireVault(
 				this.index,
@@ -1129,6 +1160,7 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 				(progress) => {
 					this.handleVaultAnalysisProgress(progress);
 				},
+				abortController.signal,
 			);
 			recomputeVaultAnalysis(analysis, this.index.getAll());
 			this.lastVaultAnalysis = analysis;
@@ -1289,7 +1321,7 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 		}
 
 		const source = await this.app.vault.read(file);
-		const analysis = await analyzeNoteContent(record, source, this.index, this.settings, this.semanticIndex);
+		const analysis = await analyzeNoteContent(record, source, this.index, this.settings, this.semanticIndex, undefined, this.getSharedMatchingContext());
 		this.lastVaultAnalysis.sourcesByPath[path] = source;
 		if (analysis.suggestions.length === 0) {
 			if (existingIndex >= 0) {
