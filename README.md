@@ -1,8 +1,6 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="Semantic Auto-Linker logo" width="360">
+  <img src="assets/hero-banner.png" alt="Semantic Auto-Linker 1.1 — Safe, review-before-write auto-linking with local AI & 3D semantic space" width="900">
 </p>
-
-<h1 align="center">Semantic Auto-Linker</h1>
 
 <p align="center">
   <a href="https://github.com/ysf-ad/semantic-auto-linker/stargazers"><img src="https://img.shields.io/github/stars/ysf-ad/semantic-auto-linker?style=social" alt="GitHub stars"></a>
@@ -10,23 +8,25 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License: MIT"></a>
 </p>
 
-Semantic Auto-Linker helps you discover and connect the hidden structure in your Obsidian vault.
-
-It finds missing wiki-links, previews the graph impact before writing anything, and lets you explore your notes as a semantic space where similar notes and concepts appear closer together.
-
-If Semantic Auto-Linker saves you time, consider starring the repo. Stars help other Obsidian users find the plugin.
+**Safe, review-before-write auto-linking for Obsidian** — with 100% local AI semantic search, whole-vault graph previews, and a 3D embedding explorer built to stay fast on 9k–10k+ note vaults.
 
 It focuses on three things:
-- safe inline linking with review before write
-- semantic structure discovery across notes and concepts
-- vault-wide review with graph impact before applying links
+- **Safe inline & footer linking** with review before write and undo-safe editor transactions
+- **100% local semantic discovery** across notes and concepts (built-in Transformers.js + cross-encoder reranking, or Ollama)
+- **Vault-wide review with graph impact** before a single file is modified
 
 ## Best for
 
-- large note vaults
-- sparse graph users
-- PKM and research notes
-- people who want review-before-write linking
+- Large vaults (tested on 9k–10k notes)
+- UUID / GUID / Zettelkasten vaults using `frontmatter.title`
+- Sparse-graph users and research / PKM vaults
+- Anyone who wants strict review-before-write linking with zero cloud dependency
+
+## Built for large vaults (1.1.0)
+
+![9,000-note vault benchmark comparing 1.0.14 vs 1.1.0](assets/benchmark-9k-notes.png)
+
+In `1.1.0`, startup cache hydration defers vector/lexical index builds until first query (`6.4 s` → `~4 ms` on a 9k-note benchmark), the Embedding Explorer uses async power-iteration PCA with a **Folder** filter and 60 pooled labels (`14–39+ s` → `~88 ms`), and live sidebar matching reuses a cached index across edits (~21× faster).
 
 ## Preview links before applying them
 
@@ -56,23 +56,22 @@ Keep a sidebar open for contextual link suggestions with confidence, source type
 
 ## Features
 
-- Analyze the current note and review suggested inline `[[links]]`
-- Analyze the whole vault and review suggestions before applying
-- Explore your vault as a semantic vector space
+- Analyze the current note and review suggested inline `[[links]]` (undo-safe `editor.transaction()` edits)
+- Analyze the whole vault with cancellable background scans and graph impact preview before applying
+- Explore your vault in 2D/3D semantic space with PCA note/concept views and **Folder** filtering
 - Choose exact matches, AI matches, or both before each whole-vault scan
 - Exclude or retarget noisy suggestions directly from review rows
+- `frontmatter.title` support with safe `[[file|Title]]` wikilinks for UUID/GUID-named vaults
 - Switch insertion mode per review:
   - `Inline` updates matched text in place
   - `Footer` writes accepted targets into a footer section
 - Strong safety rules:
-  - skip frontmatter
-  - skip fenced code and inline code
+  - skip frontmatter, HTML tags/attributes, comments, bare URLs, and numeric dates
+  - skip fenced code (including nested fences) and inline code
   - skip existing wikilinks and Markdown links
-  - skip self-links
-  - avoid duplicate link targets in the same note
+  - skip self-links and avoid duplicate link targets in the same note
 - Deterministic matching for titles, aliases, normalization, and acronyms
-- Local semantic retrieval with a built-in embedding model or Ollama
-- Embedding explorer with PCA note/concept views
+- Local semantic retrieval with a built-in embedding model + cross-encoder reranker, or Ollama
 - Persistent whole-vault review state with background refresh when notes change
 
 ## Semantic mode
