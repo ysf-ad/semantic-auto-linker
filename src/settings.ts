@@ -80,13 +80,20 @@ export const DEFAULT_SETTINGS: SemanticAutoLinkerSettings = {
 
 export class SemanticAutoLinkerSettingTab extends PluginSettingTab {
 	plugin: SemanticAutoLinkerPlugin;
+	private modelRefreshTimeoutHandle: number | null = null;
+	private indexRebuildTimeoutHandle: number | null = null;
 
 	constructor(app: App, plugin: SemanticAutoLinkerPlugin) {
 		super(app, plugin);
 		this.plugin = plugin;
 	}
 
+	hide(): void {
+		this.clearPendingTimers();
+	}
+
 	display(): void {
+		this.clearPendingTimers();
 		const { containerEl } = this;
 		containerEl.empty();
 
@@ -163,9 +170,10 @@ export class SemanticAutoLinkerSettingTab extends PluginSettingTab {
 				.addTextArea((text) =>
 					text
 						.setValue(formatMultilineSetting(this.plugin.settings.excludedFolders))
-						.onChange(async (value) => {
+					.onChange(async (value) => {
 						this.plugin.settings.excludedFolders = splitMultilineSetting(value);
 						await this.plugin.saveSettings();
+						this.scheduleIndexRebuild();
 					}),
 			);
 
@@ -179,6 +187,7 @@ export class SemanticAutoLinkerSettingTab extends PluginSettingTab {
 					.onChange(async (value) => {
 						this.plugin.settings.excludedFiles = splitMultilineSetting(value);
 						await this.plugin.saveSettings();
+						this.scheduleIndexRebuild();
 					}),
 			);
 
@@ -305,18 +314,27 @@ export class SemanticAutoLinkerSettingTab extends PluginSettingTab {
 				});
 			});
 
+		let localModelText: TextComponent | null = null;
+		let liveModelDropdown: DropdownComponent | null = null;
+		let configuredModelText: TextComponent | null = null;
+
 		new Setting(containerEl)
 			.setName("Local embedding model")
 			.setDesc("Transformers.js model downloaded automatically on first build and cached locally by Obsidian/Electron.")
-			.addText((text) =>
-				text
+			.addText((text) => {
+				localModelText = text;
+				return text
 					.setPlaceholder(DEFAULT_SETTINGS.semanticTransformersModel)
 					.setValue(this.plugin.settings.semanticTransformersModel)
 					.onChange(async (value) => {
-						this.plugin.settings.semanticTransformersModel = value.trim() || DEFAULT_SETTINGS.semanticTransformersModel;
+						const nextModel = value.trim() || DEFAULT_SETTINGS.semanticTransformersModel;
+						this.plugin.settings.semanticTransformersModel = nextModel;
+						if (this.plugin.settings.semanticProviderId === "transformers") {
+							configuredModelText?.setValue(nextModel);
+						}
 						await this.plugin.saveSettings();
-					}),
-			);
+					});
+			});
 
 		new Setting(containerEl)
 			.setName("Local compute")
@@ -350,8 +368,6 @@ export class SemanticAutoLinkerSettingTab extends PluginSettingTab {
 		const liveModelSetting = new Setting(containerEl)
 			.setName("Live provider models")
 			.setDesc("Refresh and pick from embedding models currently available for the selected semantic provider.");
-		let liveModelDropdown: DropdownComponent | null = null;
-		let configuredModelText: TextComponent | null = null;
 		const liveModelStatusEl = liveModelSetting.descEl.createDiv({ cls: "semantic-auto-linker-setting-hint" });
 
 		liveModelSetting
@@ -365,6 +381,9 @@ export class SemanticAutoLinkerSettingTab extends PluginSettingTab {
 					}
 					this.setConfiguredProviderModel(value);
 					configuredModelText?.setValue(value);
+					if (this.plugin.settings.semanticProviderId === "transformers") {
+						localModelText?.setValue(value);
+					}
 					await this.plugin.saveSettings();
 				});
 			})
@@ -384,7 +403,7 @@ export class SemanticAutoLinkerSettingTab extends PluginSettingTab {
 					.onChange(async (value) => {
 						this.plugin.settings.semanticOllamaBaseUrl = value.trim() || DEFAULT_SETTINGS.semanticOllamaBaseUrl;
 						await this.plugin.saveSettings();
-						await this.displayLiveSemanticModels(liveModelDropdown, liveModelStatusEl);
+						this.scheduleLiveModelRefresh(liveModelDropdown, liveModelStatusEl);
 					}),
 			);
 
@@ -397,7 +416,11 @@ export class SemanticAutoLinkerSettingTab extends PluginSettingTab {
 					.setPlaceholder(this.getDefaultProviderModel())
 					.setValue(this.getConfiguredProviderModel())
 					.onChange(async (value) => {
-						this.setConfiguredProviderModel(value.trim() || this.getDefaultProviderModel());
+						const nextModel = value.trim() || this.getDefaultProviderModel();
+						this.setConfiguredProviderModel(nextModel);
+						if (this.plugin.settings.semanticProviderId === "transformers") {
+							localModelText?.setValue(nextModel);
+						}
 						await this.plugin.saveSettings();
 						populateLiveModelDropdown(liveModelDropdown, [], this.getConfiguredProviderModel());
 					});
@@ -498,6 +521,40 @@ export class SemanticAutoLinkerSettingTab extends PluginSettingTab {
 			);
 
 		void this.displayLiveSemanticModels(liveModelDropdown, liveModelStatusEl);
+	}
+
+	private scheduleLiveModelRefresh(
+		dropdown: DropdownComponent | null,
+		statusEl: HTMLDivElement | null,
+	): void {
+		if (this.modelRefreshTimeoutHandle !== null) {
+			window.clearTimeout(this.modelRefreshTimeoutHandle);
+		}
+		this.modelRefreshTimeoutHandle = window.setTimeout(() => {
+			this.modelRefreshTimeoutHandle = null;
+			void this.displayLiveSemanticModels(dropdown, statusEl);
+		}, 500);
+	}
+
+	private scheduleIndexRebuild(): void {
+		if (this.indexRebuildTimeoutHandle !== null) {
+			window.clearTimeout(this.indexRebuildTimeoutHandle);
+		}
+		this.indexRebuildTimeoutHandle = window.setTimeout(() => {
+			this.indexRebuildTimeoutHandle = null;
+			void this.plugin.rebuildIndex();
+		}, 500);
+	}
+
+	private clearPendingTimers(): void {
+		if (this.modelRefreshTimeoutHandle !== null) {
+			window.clearTimeout(this.modelRefreshTimeoutHandle);
+			this.modelRefreshTimeoutHandle = null;
+		}
+		if (this.indexRebuildTimeoutHandle !== null) {
+			window.clearTimeout(this.indexRebuildTimeoutHandle);
+			this.indexRebuildTimeoutHandle = null;
+		}
 	}
 
 	private async displayLiveSemanticModels(

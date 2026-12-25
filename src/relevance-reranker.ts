@@ -47,6 +47,12 @@ export class LocalRelevanceReranker {
 		this.queue = work.then(() => undefined, () => undefined);
 		return work;
 	}
+
+	dispose(): void {
+		this.scorer = null;
+		this.failedUntil = 0;
+		this.failure = undefined;
+	}
 }
 
 async function loadScorer(): Promise<ScorePairs> {

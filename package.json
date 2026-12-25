@@ -1,6 +1,6 @@
 {
 	"name": "semantic-auto-linker",
-	"version": "1.0.14",
+	"version": "1.0.15",
 	"description": "Safe and reviewable auto-linking for Obsidian",
 	"main": "main.js",
 	"type": "module",
@@ -14,7 +14,8 @@
 		"sync:dev-vault": "powershell -NoProfile -Command \"Copy-Item main.js,manifest.json,styles.css -Destination .\\dev-vault\\.obsidian\\plugins\\semantic-auto-linker -Force\"",
 		"build:dev-vault": "npm run build && npm run sync:dev-vault",
 		"version": "node version-bump.mjs && git add manifest.json versions.json",
-		"lint": "eslint ."
+		"lint": "eslint .",
+		"test:lifecycle": "node --test tests/plugin-lifecycle-and-safety.test.mjs"
 	},
 	"keywords": [
 		"obsidian-plugin",
@@ -49,7 +50,9 @@
 		"minisearch": "^7.2.0",
 		"ml-pca": "^4.1.1",
 		"obsidian": "latest",
-		"three": "^0.150.1",
-		"three-spritetext": "^1.10.0"
+		"three": "^0.183.1"
+	},
+	"overrides": {
+		"three": "$three"
 	}
 }

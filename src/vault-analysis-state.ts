@@ -45,7 +45,7 @@ export function serializeVaultAnalysis(
 ): PersistedVaultAnalysisSnapshot {
 	return {
 		results: analysis.results.map(serializeAnalysisResult),
-		sourcesByPath: { ...analysis.sourcesByPath },
+		sourcesByPath: {},
 		updatedAt: Date.now(),
 		revision,
 	};

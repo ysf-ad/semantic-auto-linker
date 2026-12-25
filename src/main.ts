@@ -26,7 +26,6 @@ import { SEMANTIC_AUTO_LINKER_VIEW_TYPE, SemanticAutoLinkerView } from "./view";
 import { SemanticProviderRegistry } from "./semantic-provider";
 import { SemanticIndex } from "./semantic-index";
 import { SemanticBuildProgressModal } from "./semantic-progress-modal";
-import { EmbeddingExplorerModal } from "./embedding-explorer-modal";
 import { createInitialVaultAnalysisJobState, hydrateVaultAnalysis, serializeVaultAnalysis } from "./vault-analysis-state";
 
 export default class SemanticAutoLinkerPlugin extends Plugin {
@@ -58,11 +57,16 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 	private liveSemanticRefreshKey: string | null = null;
 	private liveSemanticRefreshRunning = false;
 	private liveSemanticDirtyPath: string | null = null;
+	private pendingLiveSemanticRefresh: { file: TFile; source: string; key: string } | null = null;
 	private lastSidebarCursorKey: string | null = null;
 	private lastKnownEditorPath: string | null = null;
+	private sidebarAnalysisCache: { key: string; analysis: AnalysisResult } | null = null;
+	private unloaded = false;
+	private dataReadyPromise: Promise<void> | null = null;
 
 	async onload(): Promise<void> {
-		await this.loadPluginData();
+		this.unloaded = false;
+		this.settings = cloneDefaultSettings();
 		this.index = new VaultIndex(this.app, this.settings);
 		this.semanticIndex = new SemanticIndex(this.app, this.index, this.semanticProviders, this.settings, this.semanticCache);
 
@@ -70,6 +74,13 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 			SEMANTIC_AUTO_LINKER_VIEW_TYPE,
 			(leaf) => new SemanticAutoLinkerView(leaf, this),
 		);
+
+		const dataPromise = this.loadPluginData();
+		this.dataReadyPromise = dataPromise;
+		await dataPromise;
+		if (this.unloaded) {
+			return;
+		}
 
 		this.addRibbonIcon("git-branch", "Semantic auto-linker", () => {
 			void this.activateView();
@@ -83,17 +94,33 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 		this.startCursorPollLoop();
 
 		this.app.workspace.onLayoutReady(async () => {
-			await this.rebuildIndex("Initial note index built");
+			if (this.unloaded) {
+				return;
+			}
+			await this.rebuildIndex();
+			if (this.unloaded) {
+				return;
+			}
 			this.restorePersistedVaultAnalysis();
 		});
 	}
 
 	onunload(): void {
+		this.unloaded = true;
 		this.indexReady = false;
+		this.sidebarAnalysisCache = null;
+		this.pendingLiveSemanticRefresh = null;
+		this.clearPendingTimers();
+		this.activeVaultReviewModal?.close();
+		this.activeVaultReviewModal = null;
+		this.semanticIndex?.dispose();
 	}
 
 	async loadPluginData(): Promise<void> {
 		const loadedData: unknown = await this.loadData();
+		if (this.unloaded) {
+			return;
+		}
 		const raw = isPluginStorageDataShape(loadedData) ? loadedData : null;
 		const settingsSource = raw && "settings" in raw ? raw.settings ?? {} : raw ?? {};
 		const semanticCache = raw && "semanticCache" in raw ? raw.semanticCache ?? {} : {};
@@ -106,16 +133,21 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 		this.vaultAnalysisJobState = vaultAnalysisJobState
 			? { ...createInitialVaultAnalysisJobState(), ...vaultAnalysisJobState }
 			: createInitialVaultAnalysisJobState();
+		this.index?.updateSettings(this.settings);
+		this.semanticIndex?.updateSettings(this.settings);
+		this.semanticIndex?.setCache(this.semanticCache);
 		if (migrated) {
 			await this.savePluginData();
 		}
 	}
 
-	async saveSettings(): Promise<void> {
+	saveSettings(): Promise<void> {
 		this.index.updateSettings(this.settings);
 		this.semanticIndex.updateSettings(this.settings);
-		await this.savePluginData();
-		this.refreshView();
+		this.sidebarAnalysisCache = null;
+		this.schedulePluginDataSave();
+		this.scheduleViewRefresh();
+		return Promise.resolve();
 	}
 
 	async savePluginData(): Promise<void> {
@@ -131,7 +163,13 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 	async rebuildIndex(successMessage?: string): Promise<void> {
 		this.index.updateSettings(this.settings);
 		await this.index.rebuild();
+		if (this.unloaded) {
+			return;
+		}
 		await this.semanticIndex.hydrateFromCache();
+		if (this.unloaded) {
+			return;
+		}
 		this.indexReady = true;
 		this.bumpVaultRevision();
 		if (successMessage) {
@@ -267,7 +305,14 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 		const cursorOffset = view?.file?.path === file.path
 			? view.editor.posToOffset(view.editor.getCursor())
 			: null;
-		const analysis = await analyzeNoteContent(record, source, this.index, this.settings, this.semanticIndex);
+		const cacheKey = `${file.path}:${this.vaultRevision}:${hashString(source)}`;
+		let analysis: AnalysisResult;
+		if (this.sidebarAnalysisCache?.key === cacheKey) {
+			analysis = this.sidebarAnalysisCache.analysis;
+		} else {
+			analysis = await analyzeNoteContent(record, source, this.index, this.settings, this.semanticIndex);
+			this.sidebarAnalysisCache = { key: cacheKey, analysis };
+		}
 		const suggestions = [...analysis.suggestions]
 			.sort((left, right) =>
 				cursorSuggestionPriority(left, cursorOffset) - cursorSuggestionPriority(right, cursorOffset)
@@ -299,10 +344,15 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 		if (directSpanStillValid) {
 			const nextSource = applySuggestionsToSource(source, [{ ...suggestion, accepted: true }]);
 			if (editor) {
-				editor.setValue(nextSource);
+				applyTextChangesToEditor(editor, source, nextSource);
 			} else {
-				await this.app.vault.modify(file, nextSource);
+				await this.app.vault.process(file, (current) =>
+					current.slice(suggestion.start, suggestion.end) === suggestion.matchedText
+						? applySuggestionsToSource(current, [{ ...suggestion, accepted: true }])
+						: current,
+				);
 			}
+			this.sidebarAnalysisCache = null;
 			this.scheduleViewRefresh();
 			return;
 		}
@@ -325,15 +375,27 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 		}
 		const nextSource = applySuggestionsToSource(source, [{ ...freshSuggestion, accepted: true }]);
 		if (editor) {
-			editor.setValue(nextSource);
+			applyTextChangesToEditor(editor, source, nextSource);
 		} else {
-			await this.app.vault.modify(file, nextSource);
+			await this.app.vault.process(file, (current) =>
+				current.slice(freshSuggestion.start, freshSuggestion.end) === freshSuggestion.matchedText
+					? applySuggestionsToSource(current, [{ ...freshSuggestion, accepted: true }])
+					: current,
+			);
 		}
+		this.sidebarAnalysisCache = null;
 		this.scheduleViewRefresh();
 	}
 
 	async showEmbeddingExplorerFromView(): Promise<void> {
 		await this.ensureIndex();
+		if (this.unloaded) {
+			return;
+		}
+		const { EmbeddingExplorerModal } = await import("./embedding-explorer-modal");
+		if (this.unloaded) {
+			return;
+		}
 		new EmbeddingExplorerModal(this.app, this, this.semanticIndex).open();
 	}
 
@@ -441,22 +503,32 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 			}
 		}));
 		this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
-			if (file instanceof TFile && file.extension === "md") {
-				void this.handleVaultMutation(async () => {
+			const wasMarkdown = oldPath.toLowerCase().endsWith(".md");
+			const isMarkdown = file instanceof TFile && file.extension === "md";
+			if (!wasMarkdown && !isMarkdown) {
+				return;
+			}
+			void this.handleVaultMutation(async () => {
+				const dirtyPaths: string[] = [];
+				if (wasMarkdown) {
 					this.index.removeFile(oldPath);
 					this.semanticIndex.removeFile(oldPath);
+					this.pendingIndexPaths.add(oldPath);
+					this.pendingSemanticPaths.add(oldPath);
+					dirtyPaths.push(oldPath);
+				}
+				if (isMarkdown) {
 					await this.index.refreshFile(file);
 					this.semanticIndex.invalidateFile(file.path);
-					this.pendingIndexPaths.add(oldPath);
 					this.pendingIndexPaths.add(file.path);
-					this.pendingSemanticPaths.add(oldPath);
 					this.pendingSemanticPaths.add(file.path);
-					this.markVaultAnalysisDirty([oldPath, file.path]);
-				});
-			}
+					dirtyPaths.push(file.path);
+				}
+				this.markVaultAnalysisDirty(dirtyPaths);
+			});
 		}));
 		this.registerEvent(this.app.vault.on("delete", (file) => {
-			if (file instanceof TFile) {
+			if (file instanceof TFile && file.extension === "md") {
 				void this.handleVaultMutation(() => {
 					this.index.removeFile(file.path);
 					this.semanticIndex.removeFile(file.path);
@@ -497,35 +569,50 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 	}
 
 	private async ensureIndex(): Promise<void> {
+		if (this.dataReadyPromise) {
+			await this.dataReadyPromise;
+		}
+		if (this.unloaded) {
+			return;
+		}
 		if (!this.indexReady) {
 			await this.rebuildIndex();
 		}
 	}
 
 	private async activateView(): Promise<void> {
-		for (const existingLeaf of this.app.workspace.getLeavesOfType(SEMANTIC_AUTO_LINKER_VIEW_TYPE)) {
-			existingLeaf.detach();
-		}
-		const leaf = this.app.workspace.getRightLeaf(false);
+		const existingLeaves = this.app.workspace.getLeavesOfType(SEMANTIC_AUTO_LINKER_VIEW_TYPE);
+		let leaf = existingLeaves[0] ?? null;
 		if (!leaf) {
-			return;
+			leaf = this.app.workspace.getRightLeaf(false);
+			if (!leaf) {
+				return;
+			}
+			await leaf.setViewState({ type: SEMANTIC_AUTO_LINKER_VIEW_TYPE, active: true });
 		}
-		await leaf.setViewState({ type: SEMANTIC_AUTO_LINKER_VIEW_TYPE, active: true });
-		this.app.workspace.rightSplit.expand();
+		this.app.workspace.rightSplit?.expand();
 		await this.app.workspace.revealLeaf(leaf);
 		this.app.workspace.setActiveLeaf(leaf, { focus: true });
 	}
 
 	private startMaintenanceLoop(): void {
 		const tick = () => {
+			if (this.unloaded) {
+				this.maintenanceTimeoutHandle = null;
+				return;
+			}
 			this.maintenanceTimeoutHandle = window.setTimeout(() => {
+				this.maintenanceTimeoutHandle = null;
+				if (this.unloaded) {
+					return;
+				}
 				void this.maybeRunAutoMaintenance();
 				tick();
 			}, 60_000);
 		};
 		tick();
 		this.register(() => {
-			if (this.maintenanceTimeoutHandle) {
+			if (this.maintenanceTimeoutHandle !== null) {
 				window.clearTimeout(this.maintenanceTimeoutHandle);
 				this.maintenanceTimeoutHandle = null;
 			}
@@ -534,18 +621,48 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 
 	private startCursorPollLoop(): void {
 		const tick = () => {
+			if (this.unloaded) {
+				this.cursorPollTimeoutHandle = null;
+				return;
+			}
 			this.cursorPollTimeoutHandle = window.setTimeout(() => {
+				this.cursorPollTimeoutHandle = null;
+				if (this.unloaded) {
+					return;
+				}
 				this.maybeRefreshForCursorMovement();
 				tick();
 			}, 250);
 		};
 		tick();
 		this.register(() => {
-			if (this.cursorPollTimeoutHandle) {
+			if (this.cursorPollTimeoutHandle !== null) {
 				window.clearTimeout(this.cursorPollTimeoutHandle);
 				this.cursorPollTimeoutHandle = null;
 			}
 		});
+	}
+
+	private clearPendingTimers(): void {
+		const handles: Array<number | null> = [
+			this.viewRefreshHandle,
+			this.pluginDataSaveHandle,
+			this.maintenanceTimeoutHandle,
+			this.cursorPollTimeoutHandle,
+			this.vaultAnalysisRefreshHandle,
+			this.liveSemanticRefreshHandle,
+		];
+		for (const handle of handles) {
+			if (handle !== null) {
+				window.clearTimeout(handle);
+			}
+		}
+		this.viewRefreshHandle = null;
+		this.pluginDataSaveHandle = null;
+		this.maintenanceTimeoutHandle = null;
+		this.cursorPollTimeoutHandle = null;
+		this.vaultAnalysisRefreshHandle = null;
+		this.liveSemanticRefreshHandle = null;
 	}
 
 	private refreshView(): void {
@@ -802,10 +919,11 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 			? upsertSeeAlsoSection(analysis.source, buildFooterSuggestionsFromAccepted(acceptedSuggestions), this.settings, useDisplayTitle)
 			: applySuggestionsToSource(analysis.source, acceptedSuggestions);
 		if (editor && this.getActiveFile()?.path === analysis.file.path) {
-			editor.setValue(nextSource);
+			applyTextChangesToEditor(editor, editor.getValue(), nextSource);
 		} else {
-			await this.app.vault.modify(analysis.file, nextSource);
+			await this.app.vault.process(analysis.file, () => nextSource);
 		}
+		this.sidebarAnalysisCache = null;
 
 		new Notice(mode === "footer"
 			? `Updated footer links from ${acceptedSuggestions.length} accepted suggestion${acceptedSuggestions.length === 1 ? "" : "s"}.`
@@ -879,9 +997,9 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 
 	private async handleVaultMutation(action: () => Promise<void>): Promise<void> {
 		await action();
+		this.sidebarAnalysisCache = null;
 		this.bumpVaultRevision();
 		this.schedulePluginDataSave();
-		this.refreshView();
 		this.scheduleViewRefresh();
 	}
 
@@ -924,12 +1042,18 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 		this.scheduleViewRefresh();
 	}
 
-	private schedulePluginDataSave(delay = 220): void {
+	private schedulePluginDataSave(delay = 600): void {
+		if (this.unloaded) {
+			return;
+		}
 		if (this.pluginDataSaveHandle) {
 			window.clearTimeout(this.pluginDataSaveHandle);
 		}
 		this.pluginDataSaveHandle = window.setTimeout(() => {
 			this.pluginDataSaveHandle = null;
+			if (this.unloaded) {
+				return;
+			}
 			void this.savePluginData();
 		}, delay);
 	}
@@ -1041,8 +1165,8 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 			removeSuggestionsForTargets(progress.preview, new Set(this.settings.excludedTargetFiles ?? []));
 			try {
 				this.activeVaultReviewModal?.updateGraphPreview(progress.preview, progress.stage !== "analyzing" || progress.current <= 3);
-			} catch {
-				// Keep the scan alive if the optional live graph preview cannot render a partial result.
+			} catch (error) {
+				console.debug("Semantic auto-linker: skipped partial graph preview update", error);
 			}
 		}
 		const records = Math.max(1, this.index.getAll().length);
@@ -1083,7 +1207,7 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 	}
 
 	private scheduleVaultAnalysisRefresh(delay = 1200): void {
-		if (!this.lastVaultAnalysis || this.vaultAnalysisRunPromise) {
+		if (this.unloaded || !this.lastVaultAnalysis || this.vaultAnalysisRunPromise) {
 			return;
 		}
 		if (this.vaultAnalysisRefreshHandle) {
@@ -1091,6 +1215,9 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 		}
 		this.vaultAnalysisRefreshHandle = window.setTimeout(() => {
 			this.vaultAnalysisRefreshHandle = null;
+			if (this.unloaded) {
+				return;
+			}
 			void this.startVaultAnalysisRun("incremental");
 		}, delay);
 	}
@@ -1117,9 +1244,6 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 				continue;
 			}
 			await this.refreshVaultAnalysisEntry(path);
-			recomputeVaultAnalysis(this.lastVaultAnalysis, this.index.getAll());
-			this.activeVaultReviewModal?.updateAnalysis(this.lastVaultAnalysis);
-			this.persistedVaultAnalysisSnapshot = serializeVaultAnalysis(this.lastVaultAnalysis, this.vaultRevision);
 			this.updateVaultAnalysisJobState({
 				status: "updating",
 				mode: "incremental",
@@ -1130,7 +1254,10 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 			});
 		}
 
+		recomputeVaultAnalysis(this.lastVaultAnalysis, this.index.getAll());
 		this.analysisRevision = this.vaultRevision;
+		this.persistedVaultAnalysisSnapshot = serializeVaultAnalysis(this.lastVaultAnalysis, this.analysisRevision);
+		this.activeVaultReviewModal?.updateAnalysis(this.lastVaultAnalysis);
 		this.updateVaultAnalysisJobState({
 			status: "complete",
 			mode: "incremental",
@@ -1225,11 +1352,17 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 	}
 
 	private scheduleViewRefresh(liveOnly = false): void {
+		if (this.unloaded) {
+			return;
+		}
 		if (this.viewRefreshHandle) {
 			window.clearTimeout(this.viewRefreshHandle);
 		}
 		this.viewRefreshHandle = window.setTimeout(() => {
 			this.viewRefreshHandle = null;
+			if (this.unloaded) {
+				return;
+			}
 			if (liveOnly) {
 				this.refreshLiveView();
 				return;
@@ -1239,24 +1372,32 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 	}
 
 	private scheduleLiveSemanticRefresh(file: TFile, source: string): void {
-		if (!this.settings.semanticMode) {
+		if (this.unloaded || !this.settings.semanticMode) {
 			return;
 		}
-		this.liveSemanticRefreshKey = `${file.path}::${source.length}::${source.slice(-64)}`;
+		const refreshKey = `${file.path}::${hashString(source)}`;
+		this.liveSemanticRefreshKey = refreshKey;
 		if (this.liveSemanticRefreshHandle) {
 			window.clearTimeout(this.liveSemanticRefreshHandle);
 		}
 		this.liveSemanticRefreshHandle = window.setTimeout(() => {
 			this.liveSemanticRefreshHandle = null;
-			void this.refreshActiveNoteSemanticEmbedding(file, source, this.liveSemanticRefreshKey);
+			if (this.unloaded) {
+				return;
+			}
+			void this.refreshActiveNoteSemanticEmbedding(file, source, refreshKey);
 		}, 900);
 	}
 
 	private async refreshActiveNoteSemanticEmbedding(file: TFile, source: string, refreshKey: string | null): Promise<void> {
-		if (!this.settings.semanticMode || this.liveSemanticRefreshRunning) {
+		if (this.unloaded || !this.settings.semanticMode) {
 			return;
 		}
 		if (!refreshKey || refreshKey !== this.liveSemanticRefreshKey) {
+			return;
+		}
+		if (this.liveSemanticRefreshRunning) {
+			this.pendingLiveSemanticRefresh = { file, source, key: refreshKey };
 			return;
 		}
 		const record = this.index.getByPath(file.path);
@@ -1266,14 +1407,21 @@ export default class SemanticAutoLinkerPlugin extends Plugin {
 		this.liveSemanticRefreshRunning = true;
 		try {
 			const updated = await this.semanticIndex.updateFileEmbedding(record, file, source);
-			if (updated) {
-				if (this.liveSemanticDirtyPath === file.path) {
+			if (updated && !this.unloaded) {
+				this.sidebarAnalysisCache = null;
+				if (this.liveSemanticDirtyPath === file.path && this.liveSemanticRefreshKey === refreshKey) {
 					this.liveSemanticDirtyPath = null;
 				}
-				this.refreshView();
+				this.schedulePluginDataSave();
+				this.scheduleViewRefresh();
 			}
 		} finally {
 			this.liveSemanticRefreshRunning = false;
+			const pending = this.pendingLiveSemanticRefresh;
+			this.pendingLiveSemanticRefresh = null;
+			if (pending && !this.unloaded && pending.key === this.liveSemanticRefreshKey) {
+				void this.refreshActiveNoteSemanticEmbedding(pending.file, pending.source, pending.key);
+			}
 		}
 	}
 
@@ -1414,8 +1562,21 @@ function isPluginStorageDataShape(value: unknown): value is Partial<PluginStorag
 	return value === null || typeof value === "object";
 }
 
-function migrateLoadedSettings(settingsSource: Partial<SemanticAutoLinkerSettings>): { settings: SemanticAutoLinkerSettings; migrated: boolean } {
-	const settings = Object.assign({}, DEFAULT_SETTINGS, settingsSource);
+export function cloneDefaultSettings(): SemanticAutoLinkerSettings {
+	return {
+		...DEFAULT_SETTINGS,
+		excludedFolders: [...DEFAULT_SETTINGS.excludedFolders],
+		excludedFiles: [...DEFAULT_SETTINGS.excludedFiles],
+		excludedTargetFiles: [...DEFAULT_SETTINGS.excludedTargetFiles],
+		excludedTargetPatterns: [...DEFAULT_SETTINGS.excludedTargetPatterns],
+		ignoredMatchTerms: [...DEFAULT_SETTINGS.ignoredMatchTerms],
+		genericTargetTerms: [...DEFAULT_SETTINGS.genericTargetTerms],
+		structuralTargetPatterns: [...DEFAULT_SETTINGS.structuralTargetPatterns],
+	};
+}
+
+export function migrateLoadedSettings(settingsSource: Partial<SemanticAutoLinkerSettings>): { settings: SemanticAutoLinkerSettings; migrated: boolean } {
+	const settings = Object.assign(cloneDefaultSettings(), settingsSource);
 	let migrated = false;
 
 	if (!isKnownSemanticProvider(settings.semanticProviderId)) {
@@ -1433,12 +1594,42 @@ function migrateLoadedSettings(settingsSource: Partial<SemanticAutoLinkerSetting
 		migrated = true;
 	}
 
-	if (settings.semanticMode !== DEFAULT_SETTINGS.semanticMode && !hasOwnSetting(settingsSource, "semanticProviderId")) {
-		settings.semanticMode = DEFAULT_SETTINGS.semanticMode;
-		migrated = true;
-	}
-
 	return { settings, migrated };
+}
+
+function applyTextChangesToEditor(editor: Editor, currentSource: string, nextSource: string): void {
+	if (currentSource === nextSource) {
+		return;
+	}
+	let prefixLength = 0;
+	const minLength = Math.min(currentSource.length, nextSource.length);
+	while (prefixLength < minLength && currentSource.charCodeAt(prefixLength) === nextSource.charCodeAt(prefixLength)) {
+		prefixLength += 1;
+	}
+	let currentEnd = currentSource.length;
+	let nextEnd = nextSource.length;
+	while (currentEnd > prefixLength && nextEnd > prefixLength && currentSource.charCodeAt(currentEnd - 1) === nextSource.charCodeAt(nextEnd - 1)) {
+		currentEnd -= 1;
+		nextEnd -= 1;
+	}
+	editor.transaction({
+		changes: [
+			{
+				from: editor.offsetToPos(prefixLength),
+				to: editor.offsetToPos(currentEnd),
+				text: nextSource.slice(prefixLength, nextEnd),
+			},
+		],
+	});
+}
+
+function hashString(value: string): string {
+	let hash = 2166136261;
+	for (let index = 0; index < value.length; index += 1) {
+		hash ^= value.charCodeAt(index);
+		hash = Math.imul(hash, 16777619);
+	}
+	return `${value.length}:${(hash >>> 0).toString(36)}`;
 }
 
 function isKnownSemanticProvider(providerId: string): boolean {

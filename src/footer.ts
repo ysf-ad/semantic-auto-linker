@@ -55,17 +55,18 @@ export function upsertSeeAlsoSection(
 		return source;
 	}
 
+	const eol = source.includes("\r\n") ? "\r\n" : "\n";
 	const heading = `## ${settings.seeAlsoHeading}`;
-	const body = suggestions.map((suggestion) => `- ${formatSeeAlsoLink(suggestion, useDisplayTitle)}`).join("\n");
-	const section = `${heading}\n${body}`;
-	const sectionRegex = new RegExp(`(^|\\n)## ${escapeRegex(settings.seeAlsoHeading)}\\n[\\s\\S]*?(?=\\n## |$)`, "m");
+	const body = suggestions.map((suggestion) => `- ${formatSeeAlsoLink(suggestion, useDisplayTitle)}`).join(eol);
+	const section = `${heading}${eol}${body}`;
+	const sectionRegex = new RegExp(`(^|\\r?\\n)## ${escapeRegex(settings.seeAlsoHeading)}\\r?\\n[\\s\\S]*?(?=\\r?\\n## |$)`, "m");
 
 	if (sectionRegex.test(source)) {
-		return source.replace(sectionRegex, `\n${section}`);
+		return source.replace(sectionRegex, (_match, leading: string) => `${leading}${section}`);
 	}
 
 	const trimmed = source.replace(/\s*$/, "");
-	return `${trimmed}\n\n${section}\n`;
+	return `${trimmed}${eol}${eol}${section}${eol}`;
 }
 
 function escapeRegex(value: string): string {

@@ -1,7 +1,7 @@
 import type { Range } from "./types";
 import { getHtmlTagRanges, getNonContentHtmlRanges } from "./non-content";
 
-const FENCED_BLOCK_REGEX = /^(```|~~~).*$/gm;
+const FENCE_LINE_REGEX = /^(\s{0,3})(`{3,}|~{3,})(.*)$/gm;
 const INLINE_CODE_REGEX = /(`+)([^`]*?)\1/g;
 const WIKILINK_REGEX = /\[\[[^[\]]+]]/g;
 const MARKDOWN_LINK_REGEX = /!?\[[^[\]]+]\([^)]+\)/g;
@@ -53,20 +53,36 @@ function getFrontmatterRange(source: string): Range | null {
 }
 
 function getFencedCodeRanges(source: string): Range[] {
-	const lines = Array.from(source.matchAll(FENCED_BLOCK_REGEX));
 	const ranges: Range[] = [];
+	let openStart: number | null = null;
+	let openChar = "";
+	let openLength = 0;
 
-	for (let index = 0; index < lines.length; index += 2) {
-		const startMatch = lines[index];
-		const endMatch = lines[index + 1];
-		if (!startMatch || startMatch.index === undefined) {
+	for (const match of source.matchAll(FENCE_LINE_REGEX)) {
+		if (match.index === undefined) {
 			continue;
 		}
-		const start = startMatch.index;
-		const end = endMatch && endMatch.index !== undefined
-			? endMatch.index + endMatch[0].length
-			: source.length;
-		ranges.push({ start, end });
+		const fence = match[2] ?? "";
+		const trailing = (match[3] ?? "").trim();
+		const char = fence[0] ?? "";
+		if (openStart === null) {
+			// Backtick fences cannot contain backticks in their info string (CommonMark)
+			if (char === "`" && trailing.includes("`")) {
+				continue;
+			}
+			openStart = match.index;
+			openChar = char;
+			openLength = fence.length;
+		} else if (char === openChar && fence.length >= openLength && trailing.length === 0) {
+			ranges.push({ start: openStart, end: match.index + match[0].length });
+			openStart = null;
+			openChar = "";
+			openLength = 0;
+		}
+	}
+
+	if (openStart !== null) {
+		ranges.push({ start: openStart, end: source.length });
 	}
 
 	return ranges;
@@ -74,13 +90,16 @@ function getFencedCodeRanges(source: string): Range[] {
 
 function getHeadingRanges(source: string): Range[] {
 	const ranges: Range[] = [];
-	let offset = 0;
-
-	for (const line of source.split(/\r?\n/)) {
-		if (line.startsWith("#")) {
-			ranges.push({ start: offset, end: offset + line.length });
+	const lineRegex = /[^\r\n]*(?:\r?\n|$)/g;
+	for (const match of source.matchAll(lineRegex)) {
+		const rawLine = match[0];
+		if (!rawLine || match.index === undefined) {
+			continue;
 		}
-		offset += line.length + 1;
+		const line = rawLine.replace(/\r?\n$/, "");
+		if (/^\s{0,3}#{1,6}(?:\s|$)/.test(line)) {
+			ranges.push({ start: match.index, end: match.index + line.length });
+		}
 	}
 
 	return ranges;

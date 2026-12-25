@@ -20,6 +20,7 @@ export interface SemanticProvider {
 	embed(text: string, settings: SemanticAutoLinkerSettings): Promise<number[]>;
 	embedBatch?(texts: string[], settings: SemanticAutoLinkerSettings): Promise<number[][]>;
 	rerank?(pairs: RelevancePair[]): Promise<number[]>;
+	dispose?(): void;
 }
 
 class DisabledSemanticProvider implements SemanticProvider {
@@ -188,6 +189,11 @@ class TransformersSemanticProvider implements SemanticProvider {
 		return this.runQueued(() => this.relevance.score(pairs));
 	}
 
+	dispose(): void {
+		this.extractorByModel.clear();
+		this.relevance.dispose();
+	}
+
 	getModelId(settings: SemanticAutoLinkerSettings): string {
 		return `transformers:${getTransformersModel(settings)}:retrieval-v3`;
 	}
@@ -285,6 +291,12 @@ export class SemanticProviderRegistry {
 		const provider = this.providers.find((candidate) => candidate.id === id);
 		return provider ?? new DisabledSemanticProvider();
 	}
+
+	dispose(): void {
+		for (const provider of this.providers) {
+			provider.dispose?.();
+		}
+	}
 }
 
 interface OllamaEmbedResponse {
@@ -300,7 +312,7 @@ async function loadTransformersExtractor(model: string, configuredDevice: Transf
 		TRANSFORMERS_IMPORT_TIMEOUT_MS,
 		"Local embedding runtime did not load in time. Please retry building embeddings.",
 	);
-	const preferredDevices = getPreferredTransformersDevices(configuredDevice);
+	const preferredDevices = await getPreferredTransformersDevices(configuredDevice);
 	let fallbackError: unknown = null;
 	for (const device of preferredDevices) {
 		try {
@@ -352,18 +364,29 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string)
 	});
 }
 
-function getPreferredTransformersDevices(configuredDevice: TransformersDevice): Array<"webgpu" | "cpu"> {
+async function getPreferredTransformersDevices(configuredDevice: TransformersDevice): Promise<Array<"webgpu" | "cpu">> {
 	if (configuredDevice === "webgpu") {
 		return ["webgpu"];
 	}
 	if (configuredDevice === "cpu") {
 		return ["cpu"];
 	}
-	return hasWebGpuSupport() ? ["webgpu", "cpu"] : ["cpu"];
+	return (await hasWebGpuSupport()) ? ["webgpu", "cpu"] : ["cpu"];
 }
 
-function hasWebGpuSupport(): boolean {
-	return typeof navigator !== "undefined" && "gpu" in navigator && Boolean(navigator.gpu);
+async function hasWebGpuSupport(): Promise<boolean> {
+	if (typeof navigator === "undefined" || !("gpu" in navigator) || !navigator.gpu) {
+		return false;
+	}
+	const gpu = navigator.gpu as { requestAdapter?: () => Promise<unknown> };
+	if (typeof gpu.requestAdapter !== "function") {
+		return true;
+	}
+	try {
+		return Boolean(await gpu.requestAdapter());
+	} catch {
+		return false;
+	}
 }
 
 function getTransformersDevice(settings: SemanticAutoLinkerSettings): TransformersDevice {
@@ -469,7 +492,8 @@ async function canEmbedWithOllama(baseUrl: string, model: string): Promise<boole
 			}),
 		});
 		return Array.isArray(payload.embeddings) && payload.embeddings.length > 0;
-	} catch {
+	} catch (error) {
+		console.debug("Semantic auto-linker: Ollama model probe failed", model, error);
 		return false;
 	}
 }

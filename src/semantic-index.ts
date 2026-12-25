@@ -58,6 +58,8 @@ export class SemanticIndex {
 	private annPathById = new Map<number, string>();
 	private searchableRecords: Array<{ record: SemanticNoteRecord; embedding: number[] }> = [];
 	private searchableRecordByPath = new Map<string, { record: SemanticNoteRecord; embedding: number[] }>();
+	private excludedTargetRegexes: RegExp[] = [];
+	private structuralTargetRegexes: RegExp[] = [];
 
 	constructor(
 		app: App,
@@ -71,11 +73,29 @@ export class SemanticIndex {
 		this.registry = registry;
 		this.settings = settings;
 		this.cache = cache;
+		this.compilePatternRegexes(settings);
 	}
 
 	updateSettings(settings: SemanticAutoLinkerSettings): void {
-		this.lastProviderAvailability = null;
+		const providerChanged = this.settings.semanticMode !== settings.semanticMode
+			|| this.settings.semanticProviderId !== settings.semanticProviderId
+			|| this.settings.semanticTransformersModel !== settings.semanticTransformersModel
+			|| this.settings.semanticTransformersDevice !== settings.semanticTransformersDevice
+			|| this.settings.semanticOllamaBaseUrl !== settings.semanticOllamaBaseUrl
+			|| this.settings.semanticOllamaModel !== settings.semanticOllamaModel;
+		if (providerChanged) {
+			this.lastProviderAvailability = null;
+		}
 		this.settings = settings;
+		this.compilePatternRegexes(settings);
+	}
+
+	dispose(): void {
+		this.queryVectorCache.clear();
+		this.queryResultCache.clear();
+		this.sparseResultCache.clear();
+		this.relevanceCache.clear();
+		this.registry.dispose();
 	}
 
 	setCache(cache: Record<string, SemanticCacheEntry>): void {
@@ -85,6 +105,10 @@ export class SemanticIndex {
 	async hydrateFromCache(): Promise<void> {
 		const nextRecords = new Map<string, SemanticNoteRecord>();
 		let latestCacheUpdate: number | null = null;
+
+		const provider = this.getActiveProvider();
+		const activeModelId = provider.getModelId(this.settings);
+		let matchingCachedCount = 0;
 
 		for (const note of this.vaultIndex.getAll()) {
 			const cached = this.cache[note.path];
@@ -104,13 +128,16 @@ export class SemanticIndex {
 			};
 			if (cacheIsUsable) {
 				latestCacheUpdate = Math.max(latestCacheUpdate ?? 0, cached.updatedAt);
+				if (cached.providerId === provider.id && cached.modelId === activeModelId) {
+					matchingCachedCount += 1;
+				}
 			}
 			nextRecords.set(note.path, record);
 		}
 
 		this.records = nextRecords;
 		this.lastBuiltAt = latestCacheUpdate;
-		this.lastProviderAvailability = nextRecords.size > 0
+		this.lastProviderAvailability = this.settings.semanticMode && matchingCachedCount > 0 && provider.id !== "none" && provider.id !== "local-fallback"
 			? { available: true, reason: null }
 			: this.lastProviderAvailability;
 		this.queryVectorCache.clear();
@@ -231,6 +258,7 @@ export class SemanticIndex {
 			const cached = this.cache[note.path];
 			const cachedIsReusable = providerAvailable && cached && isCacheMetadataFresh(cached, note.file.stat.mtime, provider.id, modelId);
 			const source = cachedIsReusable ? null : await this.readFileForSemanticIndex(note.file);
+			const readTimedOut = !cachedIsReusable && source === null;
 			const summary = cachedIsReusable ? cached.summary : summarizeNote(source ?? "", Math.max(1200, this.settings.semanticSummaryLength));
 			const sourceText = cachedIsReusable ? cached.sourceText : buildSemanticSourceText(note, summarizeNote(source ?? "", Number.MAX_SAFE_INTEGER));
 
@@ -252,6 +280,8 @@ export class SemanticIndex {
 				record.modelId = cached.modelId;
 				record.embedding = cached.embedding;
 				record.passages = cached.passages;
+			} else if (readTimedOut) {
+				// Leave timed-out reads unembedded rather than caching an empty note body.
 			} else if (providerAvailable && cached && isCacheFresh(cached, note.file.stat.mtime, provider.id, modelId, sourceText)) {
 				record.providerId = cached.providerId;
 				record.modelId = cached.modelId;
@@ -582,7 +612,7 @@ export class SemanticIndex {
 		}
 		const eligible = [...candidates.values()].filter((match) => {
 			const record = this.records.get(match.targetPath);
-			return record && !shouldSkipStructuralSemanticTarget(record, this.settings)
+			return record && !this.shouldSkipStructuralTarget(record)
 				&& (!context || [...normalizedQuery.matchAll(/[\p{L}\p{N}]+(?:[-_.][\p{L}\p{N}]+)*/gu)]
 					.filter(([token]) => /\d{4,}/.test(token)).every(([id]) => [record.title, ...record.aliases].some(label => label.includes(id))))
 				&& Number.isFinite(match.score)
@@ -1023,7 +1053,7 @@ export class SemanticIndex {
 			&& record.providerId === providerId
 			&& Boolean(record.embedding)
 			&& !this.isExcludedTarget(record.path)
-			&& !shouldSkipStructuralSemanticTarget(record, this.settings)
+			&& !this.shouldSkipStructuralTarget(record)
 			&& !linkedTargets.has(record.path)
 			&& !linkedTargets.has(record.path.replace(/\.md$/i, ""))
 			&& !linkedTargets.has(record.title);
@@ -1046,9 +1076,30 @@ export class SemanticIndex {
 		if ((this.settings.excludedTargetFiles ?? []).includes(path)) {
 			return true;
 		}
+		if (this.excludedTargetRegexes.length === 0) {
+			return false;
+		}
 		const record = this.records.get(path);
 		const title = record?.title ?? path.replace(/\.md$/i, "").split("/").pop() ?? path;
-		return matchesAnyStructuralPattern(title, path, this.settings.excludedTargetPatterns ?? []);
+		return this.excludedTargetRegexes.some((regex) => regex.test(title) || regex.test(path));
+	}
+
+	private shouldSkipStructuralTarget(record: SemanticNoteRecord): boolean {
+		if (this.settings.skipStructuralTargets === false || record.aliases.length > 0) {
+			return false;
+		}
+		return this.structuralTargetRegexes.some((regex) => regex.test(record.title) || regex.test(record.path));
+	}
+
+	private compilePatternRegexes(settings: SemanticAutoLinkerSettings): void {
+		this.excludedTargetRegexes = (settings.excludedTargetPatterns ?? [])
+			.map((pattern) => pattern.trim())
+			.filter(Boolean)
+			.map(wildcardPatternToRegex);
+		this.structuralTargetRegexes = (settings.structuralTargetPatterns ?? FALLBACK_STRUCTURAL_TARGET_PATTERNS)
+			.map((pattern) => pattern.trim())
+			.filter(Boolean)
+			.map(wildcardPatternToRegex);
 	}
 }
 
@@ -1077,22 +1128,10 @@ function scoreSemanticMatch(_query: string, record: SemanticNoteRecord, queryVec
 		: cosineSimilarity(queryVector, embedding);
 }
 
-function shouldSkipStructuralSemanticTarget(record: SemanticNoteRecord, settings: SemanticAutoLinkerSettings): boolean {
-	if (settings.skipStructuralTargets === false || record.aliases.length > 0) return false;
-	return matchesAnyStructuralPattern(record.title, record.path, settings.structuralTargetPatterns ?? FALLBACK_STRUCTURAL_TARGET_PATTERNS);
-}
-
-function matchesAnyStructuralPattern(title: string, path: string, patterns: string[]): boolean {
-	return patterns.some((pattern) => {
-		const regex = wildcardPatternToRegex(pattern);
-		return regex.test(title) || regex.test(path);
-	});
-}
-
 function wildcardPatternToRegex(pattern: string): RegExp {
 	const escaped = pattern.trim()
 		.replace(/[.+^${}()|[\]\\]/g, "\\$&")
-		.replace(/\*/g, ".*")
+		.replace(/\*+/g, ".*")
 		.replace(/\?/g, ".");
 	return new RegExp(`^${escaped}$`, "i");
 }

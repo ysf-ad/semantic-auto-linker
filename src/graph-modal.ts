@@ -40,6 +40,7 @@ export class GraphPreviewPanel {
 	private beforeButtonEl: HTMLButtonElement | null = null;
 	private afterButtonEl: HTMLButtonElement | null = null;
 	private fitOnNextEngineStop = false;
+	private fitTimeoutHandle: number | null = null;
 
 	constructor(app: App, containerEl: HTMLElement, analysis: VaultAnalysisResult, initialMode: GraphMode = "after") {
 		this.app = app;
@@ -57,6 +58,10 @@ export class GraphPreviewPanel {
 	}
 
 	destroy(): void {
+		if (this.fitTimeoutHandle !== null) {
+			window.clearTimeout(this.fitTimeoutHandle);
+			this.fitTimeoutHandle = null;
+		}
 		this.resizeObserver?.disconnect();
 		this.resizeObserver = null;
 		this.graph?._destructor();
@@ -195,7 +200,13 @@ export class GraphPreviewPanel {
 		renderStats(this.statsEl, this.analysis, this.mode, data.links.length);
 		renderTopList(this.topListEl, this.analysis.graphPreview.nodes, this.mode);
 		if (options.refit && options.preserveLayout) {
-			window.setTimeout(() => this.fitGraph(180), 0);
+			if (this.fitTimeoutHandle !== null) {
+				window.clearTimeout(this.fitTimeoutHandle);
+			}
+			this.fitTimeoutHandle = window.setTimeout(() => {
+				this.fitTimeoutHandle = null;
+				this.fitGraph(180);
+			}, 0);
 		}
 	}
 
@@ -361,31 +372,67 @@ function createCommunityForce(): ((alpha: number) => void) & { initialize: (node
 
 function createCollideForce(radiusForNode: (node: ForceNode) => number): ((alpha: number) => void) & { initialize: (nodes: ForceNode[]) => void } {
 	let nodes: ForceNode[] = [];
+	const cellSize = 52;
 	const force = (alpha: number) => {
+		const grid = new Map<string, number[]>();
+		for (let index = 0; index < nodes.length; index += 1) {
+			const node = nodes[index];
+			if (!node) {
+				continue;
+			}
+			const cx = Math.floor((node.x ?? 0) / cellSize);
+			const cy = Math.floor((node.y ?? 0) / cellSize);
+			const key = `${cx},${cy}`;
+			const bucket = grid.get(key);
+			if (bucket) {
+				bucket.push(index);
+			} else {
+				grid.set(key, [index]);
+			}
+		}
+
 		for (let leftIndex = 0; leftIndex < nodes.length; leftIndex += 1) {
 			const left = nodes[leftIndex];
 			if (!left) {
 				continue;
 			}
-			for (let rightIndex = leftIndex + 1; rightIndex < nodes.length; rightIndex += 1) {
-				const right = nodes[rightIndex];
-				if (!right) {
-					continue;
+			const leftX = left.x ?? 0;
+			const leftY = left.y ?? 0;
+			const leftRadius = radiusForNode(left);
+			const cx = Math.floor(leftX / cellSize);
+			const cy = Math.floor(leftY / cellSize);
+
+			for (let dxCell = -1; dxCell <= 1; dxCell += 1) {
+				for (let dyCell = -1; dyCell <= 1; dyCell += 1) {
+					const bucket = grid.get(`${cx + dxCell},${cy + dyCell}`);
+					if (!bucket) {
+						continue;
+					}
+					for (const rightIndex of bucket) {
+						if (rightIndex <= leftIndex) {
+							continue;
+						}
+						const right = nodes[rightIndex];
+						if (!right) {
+							continue;
+						}
+						const dx = (right.x ?? 0) - leftX;
+						const dy = (right.y ?? 0) - leftY;
+						const minDistance = leftRadius + radiusForNode(right);
+						const distSq = dx * dx + dy * dy;
+						if (distSq >= minDistance * minDistance) {
+							continue;
+						}
+						const distance = Math.sqrt(distSq) || 1;
+						const push = ((minDistance - distance) / distance) * 0.18 * alpha;
+						const offsetX = dx * push;
+						const offsetY = dy * push;
+						left.vx = (left.vx ?? 0) - offsetX;
+						left.vy = (left.vy ?? 0) - offsetY;
+						right.vx = (right.vx ?? 0) + offsetX;
+						right.vy = (right.vy ?? 0) + offsetY;
+					}
 				}
-				const dx = (right.x ?? 0) - (left.x ?? 0);
-				const dy = (right.y ?? 0) - (left.y ?? 0);
-				const distance = Math.sqrt(dx * dx + dy * dy) || 1;
-				const minDistance = radiusForNode(left) + radiusForNode(right);
-				if (distance >= minDistance) {
-					continue;
-				}
-				const push = ((minDistance - distance) / distance) * 0.18 * alpha;
-				const offsetX = dx * push;
-				const offsetY = dy * push;
-				left.vx = (left.vx ?? 0) - offsetX;
-				left.vy = (left.vy ?? 0) - offsetY;
-				right.vx = (right.vx ?? 0) + offsetX;
-				right.vy = (right.vy ?? 0) + offsetY;
 			}
 		}
 	};

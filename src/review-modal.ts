@@ -26,6 +26,7 @@ export class VaultLinkModeModal extends Modal {
 	private warning: string | null;
 	private resolveChoice: (choice: VaultLinkModeChoice | null) => void;
 	private onBuildEmbeddings: (() => Promise<void>) | null;
+	private resolved = false;
 
 	constructor(
 		app: Modal["app"],
@@ -88,18 +89,27 @@ export class VaultLinkModeModal extends Modal {
 			render();
 		};
 		cancelButton.onclick = () => {
-			this.resolveChoice(null);
+			this.finish(null);
 			this.close();
 		};
 		startButton.onclick = () => {
-			this.resolveChoice({ ...this.choice });
+			this.finish({ ...this.choice });
 			this.close();
 		};
 		render();
 	}
 
 	onClose(): void {
+		this.finish(null);
 		this.contentEl.empty();
+	}
+
+	private finish(choice: VaultLinkModeChoice | null): void {
+		if (this.resolved) {
+			return;
+		}
+		this.resolved = true;
+		this.resolveChoice(choice);
 	}
 }
 
@@ -111,6 +121,8 @@ export class LinkReviewModal extends Modal {
 	private targetCandidates: NoteRecord[];
 	private insertionMode: ReviewInsertionMode = "inline";
 	private useDisplayTitle = true;
+	private summaryEl: HTMLParagraphElement | null = null;
+	private listEl: HTMLDivElement | null = null;
 
 	constructor(
 		app: Modal["app"],
@@ -134,7 +146,7 @@ export class LinkReviewModal extends Modal {
 		contentEl.empty();
 		contentEl.addClass("semantic-auto-linker-modal");
 
-		contentEl.createEl("p", {
+		this.summaryEl = contentEl.createEl("p", {
 			text: `${this.analysis.suggestions.length} suggestion${this.analysis.suggestions.length === 1 ? "" : "s"} found for ${this.analysis.file.basename}.`,
 		});
 
@@ -162,9 +174,12 @@ export class LinkReviewModal extends Modal {
 
 		const acceptAll = actionRow.createEl("button", { text: "Accept all", cls: "mod-cta" });
 		const rejectAll = actionRow.createEl("button", { text: "Reject all" });
-		const apply = actionRow.createEl("button", { text: "Apply accepted", cls: "mod-cta" });
+		const apply = actionRow.createEl("button", {
+			text: this.insertionMode === "footer" ? "Update footer" : "Apply accepted",
+			cls: "mod-cta",
+		});
 		const displayTitleOption = actionRow.createEl("label", { cls: "semantic-auto-linker-footer-option" });
-		displayTitleOption.setCssProps({ display: "none" });
+		displayTitleOption.setCssProps({ display: this.insertionMode === "footer" ? "" : "none" });
 		const displayTitleCheckbox = displayTitleOption.createEl("input", { type: "checkbox" });
 		displayTitleCheckbox.checked = this.useDisplayTitle;
 		displayTitleCheckbox.onchange = () => {
@@ -202,9 +217,36 @@ export class LinkReviewModal extends Modal {
 			});
 		};
 
-		const listEl = contentEl.createDiv({ cls: "semantic-auto-linker-list" });
+		this.listEl = contentEl.createDiv({ cls: "semantic-auto-linker-list" });
+		this.renderSuggestionList();
+	}
+
+	onClose(): void {
+		this.summaryEl = null;
+		this.listEl = null;
+		this.contentEl.empty();
+	}
+
+	private renderSuggestionList(): void {
+		if (this.summaryEl) {
+			this.summaryEl.setText(
+				`${this.analysis.suggestions.length} suggestion${this.analysis.suggestions.length === 1 ? "" : "s"} found for ${this.analysis.file.basename}.`,
+			);
+		}
+		if (!this.listEl) {
+			return;
+		}
+		const previousScrollTop = this.listEl.scrollTop;
+		this.listEl.empty();
+		if (this.analysis.suggestions.length === 0) {
+			this.listEl.createDiv({
+				text: "No remaining suggestions.",
+				cls: "semantic-auto-linker-empty-state",
+			});
+			return;
+		}
 		for (const suggestion of this.analysis.suggestions) {
-			createSuggestionReviewRow(listEl, suggestion, {
+			createSuggestionReviewRow(this.listEl, suggestion, {
 				meta: `${suggestion.reason} | ${(suggestion.confidence * 100).toFixed(0)}%`,
 				contextLabel: "Preview",
 				onToggle: () => undefined,
@@ -217,10 +259,7 @@ export class LinkReviewModal extends Modal {
 				onRetarget: (target) => this.retargetSuggestion(suggestion, target),
 			});
 		}
-	}
-
-	onClose(): void {
-		this.contentEl.empty();
+		this.listEl.scrollTop = previousScrollTop;
 	}
 
 	private refreshRows(): void {
@@ -236,13 +275,13 @@ export class LinkReviewModal extends Modal {
 
 	private async excludeTarget(targetPath: string, targetTitle: string): Promise<void> {
 		this.analysis.suggestions = this.analysis.suggestions.filter((suggestion) => suggestion.targetPath !== targetPath);
-		this.onOpen();
+		this.renderSuggestionList();
 		await this.onExcludeTarget?.(targetPath, targetTitle);
 	}
 
 	private retargetSuggestion(suggestion: LinkSuggestion, target: NoteRecord): void {
 		applySuggestionTarget(suggestion, target);
-		this.onOpen();
+		this.renderSuggestionList();
 	}
 }
 
@@ -355,9 +394,12 @@ export class VaultReviewModal extends Modal {
 		const rejectAll = actionRow.createEl("button", { text: "Reject all" });
 		const acceptFiltered = actionRow.createEl("button", { text: "Select filtered" });
 		const rejectFiltered = actionRow.createEl("button", { text: "Deselect filtered" });
-		const apply = actionRow.createEl("button", { text: "Apply accepted", cls: "mod-cta" });
+		const apply = actionRow.createEl("button", {
+			text: this.insertionMode === "footer" ? "Update footer" : "Apply accepted",
+			cls: "mod-cta",
+		});
 		const displayTitleOption = actionRow.createEl("label", { cls: "semantic-auto-linker-footer-option" });
-		displayTitleOption.setCssProps({ display: "none" });
+		displayTitleOption.setCssProps({ display: this.insertionMode === "footer" ? "" : "none" });
 		const displayTitleCheckbox = displayTitleOption.createEl("input", { type: "checkbox" });
 		displayTitleCheckbox.checked = this.useDisplayTitle;
 		displayTitleCheckbox.onchange = () => {

@@ -46,7 +46,14 @@ export class EmbeddingExplorerModal extends Modal {
 	private resizeObserver: ResizeObserver | null = null;
 	private points: SemanticProjectionPoint[] = [];
 	private currentNodes: ExplorerNode[] = [];
+	private currentNodeById = new Map<string, ExplorerNode>();
+	private labelElements = new Map<string, HTMLElement>();
+	private lastLabelCameraKey = "";
 	private labelFrame = 0;
+	private renderFitTimeoutHandle: number | null = null;
+	private fitCloserTimeoutHandle: number | null = null;
+	private sharedSphereGeometry: THREE.SphereGeometry | null = null;
+	private materialByColor = new Map<string, THREE.MeshBasicMaterial>();
 	private loadingOverlayEl: HTMLElement | null = null;
 	private projectionRunId = 0;
 
@@ -129,6 +136,7 @@ export class EmbeddingExplorerModal extends Modal {
 					.onChange(async (value) => {
 						this.plugin.settings.semanticExplorerLabelDistance = value;
 						await this.plugin.saveSettings();
+						this.lastLabelCameraKey = "";
 						this.updateLabelPositions();
 					}),
 			);
@@ -144,14 +152,27 @@ export class EmbeddingExplorerModal extends Modal {
 	}
 
 	onClose(): void {
+		this.projectionRunId += 1;
 		this.resizeObserver?.disconnect();
 		this.resizeObserver = null;
 		if (this.labelFrame) {
 			window.cancelAnimationFrame(this.labelFrame);
 			this.labelFrame = 0;
 		}
+		if (this.renderFitTimeoutHandle !== null) {
+			window.clearTimeout(this.renderFitTimeoutHandle);
+			this.renderFitTimeoutHandle = null;
+		}
+		if (this.fitCloserTimeoutHandle !== null) {
+			window.clearTimeout(this.fitCloserTimeoutHandle);
+			this.fitCloserTimeoutHandle = null;
+		}
 		this.graph?._destructor();
 		this.graph = null;
+		this.disposeThreeResources();
+		this.labelElements.clear();
+		this.currentNodeById.clear();
+		this.lastLabelCameraKey = "";
 		this.labelLayerEl = null;
 		this.loadingOverlayEl = null;
 		this.projectionSettingsEl = null;
@@ -179,7 +200,7 @@ export class EmbeddingExplorerModal extends Modal {
 			.nodeLabel((node: ExplorerNode) => this.projectionScope === "notes" ? node.label : `${node.label} | ${node.parentTitle}`)
 			.nodeColor((node: ExplorerNode) => node.color)
 			.nodeVal(4)
-			.nodeThreeObject((node: ExplorerNode) => createNodeObject(node))
+			.nodeThreeObject((node: ExplorerNode) => this.createNodeObject(node))
 			.linkDirectionalParticles((link: ExplorerLink) => link.weight >= 0.72 ? 1 : 0)
 			.linkDirectionalParticleWidth(0.8)
 			.linkDirectionalParticleSpeed(0.0025)
@@ -259,6 +280,8 @@ export class EmbeddingExplorerModal extends Modal {
 		const nodes = buildExplorerNodes(this.points, this.colorMode);
 		const links = buildNeighborLinks(this.points, 3);
 		this.currentNodes = nodes;
+		this.currentNodeById = new Map(nodes.map((node) => [node.id, node]));
+		this.lastLabelCameraKey = "";
 
 		this.graph
 			.width(Math.max(480, this.graphHostEl.clientWidth))
@@ -284,8 +307,13 @@ export class EmbeddingExplorerModal extends Modal {
 			renderSeparationMatrixAccordion(this.summaryEl, this.points);
 		}
 		this.renderLabelLayer();
-		window.setTimeout(() => {
+		if (this.renderFitTimeoutHandle !== null) {
+			window.clearTimeout(this.renderFitTimeoutHandle);
+		}
+		this.renderFitTimeoutHandle = window.setTimeout(() => {
+			this.renderFitTimeoutHandle = null;
 			this.fitCloser(300);
+			this.lastLabelCameraKey = "";
 			this.updateLabelPositions();
 		}, 0);
 	}
@@ -326,7 +354,11 @@ export class EmbeddingExplorerModal extends Modal {
 			return;
 		}
 		this.graph.zoomToFit(durationMs, 0);
-		window.setTimeout(() => {
+		if (this.fitCloserTimeoutHandle !== null) {
+			window.clearTimeout(this.fitCloserTimeoutHandle);
+		}
+		this.fitCloserTimeoutHandle = window.setTimeout(() => {
+			this.fitCloserTimeoutHandle = null;
 			if (!this.graph) {
 				return;
 			}
@@ -348,57 +380,51 @@ export class EmbeddingExplorerModal extends Modal {
 			return;
 		}
 		this.labelLayerEl.empty();
+		this.labelElements.clear();
 		for (const node of this.currentNodes) {
 			const labelEl = this.labelLayerEl.createDiv({ cls: "semantic-auto-linker-embedding-label" });
 			labelEl.dataset.nodeId = node.id;
 			labelEl.setText(this.projectionScope === "notes" ? node.label : `${node.label} | ${node.parentTitle}`);
 			labelEl.setAttribute("title", this.projectionScope === "notes" ? node.label : `${node.label} · ${node.parentTitle}`);
+			this.labelElements.set(node.id, labelEl);
 		}
+		this.lastLabelCameraKey = "";
 		this.updateLabelPositions();
 	}
 
 	private updateLabelPositions(): void {
-		if (!this.graph || !this.graphHostEl || !this.labelLayerEl) {
-			return;
-		}
-		const graphNodes = this.graph.graphData().nodes as ExplorerNode[] | undefined;
-		const positionedNodes = graphNodes?.length ? graphNodes : this.currentNodes;
-		if (positionedNodes.length === 0) {
+		if (!this.graph || !this.graphHostEl || !this.labelLayerEl || this.labelElements.size === 0) {
 			return;
 		}
 		const width = this.graphHostEl.clientWidth;
 		const height = this.graphHostEl.clientHeight;
 		const cameraPosition = this.graph.cameraPosition();
+		const camX = cameraPosition.x ?? 0;
+		const camY = cameraPosition.y ?? 0;
+		const camZ = cameraPosition.z ?? 0;
 		const labelDistance = this.plugin.settings.semanticExplorerLabelDistance;
-		const visibleNodeIds = new Set(
-			positionedNodes
-				.map((node) => ({
-					id: node.id,
-					distance: Math.sqrt(
-						((node.x ?? 0) - (cameraPosition.x ?? 0)) ** 2 +
-						((node.y ?? 0) - (cameraPosition.y ?? 0)) ** 2 +
-						((node.z ?? 0) - (cameraPosition.z ?? 0)) ** 2,
-					),
-				}))
-				.filter((entry) => entry.distance <= labelDistance * 1.15)
-				.sort((left, right) => left.distance - right.distance)
-				.map((entry) => entry.id),
-		);
-		const labels = Array.from(this.labelLayerEl.querySelectorAll<HTMLElement>(".semantic-auto-linker-embedding-label"));
-		for (const labelEl of labels) {
-			const nodeId = labelEl.dataset.nodeId;
-			const node = nodeId ? positionedNodes.find((entry) => entry.id === nodeId) : null;
+		const cameraKey = `${camX.toFixed(1)},${camY.toFixed(1)},${camZ.toFixed(1)}|${width}x${height}|${labelDistance}|${this.currentNodes.length}`;
+		if (cameraKey === this.lastLabelCameraKey) {
+			return;
+		}
+		this.lastLabelCameraKey = cameraKey;
+
+		const maxDistance = labelDistance * 1.15;
+		const maxDistanceSq = maxDistance * maxDistance;
+		const safeLabelDistance = Math.max(1, labelDistance);
+
+		for (const [nodeId, labelEl] of this.labelElements) {
+			const node = this.currentNodeById.get(nodeId);
 			if (!node) {
-					labelEl.setCssProps({ opacity: "0" });
+				labelEl.setCssProps({ opacity: "0" });
 				continue;
 			}
-			const nodeDistance = Math.sqrt(
-				((node.x ?? 0) - (cameraPosition.x ?? 0)) ** 2 +
-				((node.y ?? 0) - (cameraPosition.y ?? 0)) ** 2 +
-				((node.z ?? 0) - (cameraPosition.z ?? 0)) ** 2,
-			);
-			if (!visibleNodeIds.has(node.id)) {
-					labelEl.setCssProps({ opacity: "0" });
+			const dx = (node.x ?? 0) - camX;
+			const dy = (node.y ?? 0) - camY;
+			const dz = (node.z ?? 0) - camZ;
+			const distSq = dx * dx + dy * dy + dz * dz;
+			if (distSq > maxDistanceSq) {
+				labelEl.setCssProps({ opacity: "0" });
 				continue;
 			}
 			const coords = this.graph.graph2ScreenCoords(node.x ?? 0, (node.y ?? 0) + 6, node.z ?? 0);
@@ -409,15 +435,37 @@ export class EmbeddingExplorerModal extends Modal {
 				&& coords.y >= 0
 				&& coords.y <= height;
 			if (!visible) {
-					labelEl.setCssProps({ opacity: "0" });
+				labelEl.setCssProps({ opacity: "0" });
 				continue;
 			}
-			const normalizedDistance = Math.min(1.2, nodeDistance / Math.max(1, labelDistance));
+			const nodeDistance = Math.sqrt(distSq);
+			const normalizedDistance = Math.min(1.2, nodeDistance / safeLabelDistance);
 			const opacity = Math.max(0.18, 1.08 - normalizedDistance);
 			const scale = Math.max(0.62, 1.04 - (normalizedDistance * 0.34));
-				labelEl.setCssProps({ opacity: opacity.toFixed(3) });
+			labelEl.setCssProps({ opacity: opacity.toFixed(3) });
 			labelEl.style.transform = `translate(${coords.x}px, ${coords.y - 14}px) translate(-50%, -100%) scale(${scale.toFixed(3)})`;
 		}
+	}
+
+	private createNodeObject(node: ExplorerNode): THREE.Object3D {
+		if (!this.sharedSphereGeometry) {
+			this.sharedSphereGeometry = new THREE.SphereGeometry(3.2, 16, 16);
+		}
+		let material = this.materialByColor.get(node.color);
+		if (!material) {
+			material = new THREE.MeshBasicMaterial({ color: node.color });
+			this.materialByColor.set(node.color, material);
+		}
+		return new THREE.Mesh(this.sharedSphereGeometry, material);
+	}
+
+	private disposeThreeResources(): void {
+		this.sharedSphereGeometry?.dispose();
+		this.sharedSphereGeometry = null;
+		for (const material of this.materialByColor.values()) {
+			material.dispose();
+		}
+		this.materialByColor.clear();
 	}
 }
 
@@ -526,13 +574,6 @@ function colorForCluster(cluster: number): string {
 		"#b6e3a1",
 	];
 	return palette[Math.abs(cluster) % palette.length] ?? "#7ee787";
-}
-
-function createNodeObject(node: ExplorerNode): THREE.Object3D {
-	return new THREE.Mesh(
-		new THREE.SphereGeometry(3.2, 16, 16),
-		new THREE.MeshBasicMaterial({ color: node.color }),
-	);
 }
 
 function renderSeparationMatrixAccordion(containerEl: HTMLElement, points: SemanticProjectionPoint[]): void {
