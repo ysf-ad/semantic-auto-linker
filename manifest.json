@@ -1,7 +1,7 @@
 {
 	"id": "semantic-auto-linker",
 	"name": "Semantic Auto-Linker",
-	"version": "1.1.1",
+	"version": "1.1.2",
 	"minAppVersion": "1.7.2",
 	"description": "Safe, review-before-write auto-linking with 100% local AI semantic search, whole-vault graph preview, and 3D embedding explorer — built for large vaults.",
 	"author": "ysf-ad",

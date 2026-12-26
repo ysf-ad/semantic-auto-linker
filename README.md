@@ -26,7 +26,7 @@ It focuses on three things:
 
 ![Same-workload latency benchmark comparing 1.0.14 vs 1.1](assets/benchmark-9k-notes.png)
 
-On identical workloads with no sampling or skipped work: 3D PCA on `9,000 × 384` vectors dropped from `14.2 s` to `431 ms` (**33×**), 20 live sidebar scans on a 9k-note vault dropped from `4.56 s` to `218 ms` (**21×**), and 3,000-point k-NN link construction dropped from `1.91 s` to `29 ms` (**66×**). Separately, `1.1` defers HNSW/MiniSearch indexing out of Obsidian startup until first search, adds a 1,500-note default sample + **Folder** filter in Embedding Explorer, and pools labels to 60 DOM elements.
+On identical workloads with no sampling or skipped work: 3D PCA on `9,000 × 384` vectors dropped from `14.2 s` to `431 ms` (**33×**), 20 live sidebar scans on a 9k-note vault dropped from `4.56 s` to `218 ms` (**21×**), and 3,000-point k-NN link construction dropped from `1.91 s` to `29 ms` (**66×**). Separately, `1.1` defers HNSW/MiniSearch indexing out of Obsidian startup until first search, caches full-vault PCA with progressive expansion (`1,500` → `3,000` → `5,000` → `All` + Fast WebGL mode), adds **Folder** and **Near active note** views in Embedding Explorer, and pools labels to 60 DOM elements.
 
 ## Preview links before applying them
 

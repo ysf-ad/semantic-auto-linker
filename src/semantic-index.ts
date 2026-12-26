@@ -62,6 +62,7 @@ export class SemanticIndex {
 	private approximateIndexBuildPromise: Promise<void> | null = null;
 	private searchableRecords: Array<{ record: SemanticNoteRecord; embedding: number[] }> = [];
 	private searchableRecordByPath = new Map<string, { record: SemanticNoteRecord; embedding: number[] }>();
+	private projectionCache: { key: string; points: SemanticProjectionPoint[] } | null = null;
 	private excludedTargetRegexes: RegExp[] = [];
 	private structuralTargetRegexes: RegExp[] = [];
 
@@ -87,6 +88,9 @@ export class SemanticIndex {
 			|| this.settings.semanticTransformersDevice !== settings.semanticTransformersDevice
 			|| this.settings.semanticOllamaBaseUrl !== settings.semanticOllamaBaseUrl
 			|| this.settings.semanticOllamaModel !== settings.semanticOllamaModel;
+		if (providerChanged || this.settings.semanticProjectionMetric !== settings.semanticProjectionMetric) {
+			this.projectionCache = null;
+		}
 		if (providerChanged) {
 			this.lastProviderAvailability = null;
 		}
@@ -147,6 +151,7 @@ export class SemanticIndex {
 		this.queryVectorCache.clear();
 		this.queryResultCache.clear();
 		this.sparseResultCache.clear();
+		this.projectionCache = null;
 		this.refreshSearchableRecords(provider.id);
 		this.lexicalIndexDirty = true;
 		this.approximateIndexDirty = true;
@@ -161,6 +166,7 @@ export class SemanticIndex {
 		this.searchableRecords = this.searchableRecords.filter((entry) => entry.record.path !== path);
 		this.queryResultCache.clear();
 		this.sparseResultCache.clear();
+		this.projectionCache = null;
 		this.searchableRecordByPath.delete(path);
 		this.approximateIndexDirty = true;
 	}
@@ -205,6 +211,7 @@ export class SemanticIndex {
 		this.queryVectorCache.clear();
 		this.queryResultCache.clear();
 		this.sparseResultCache.clear();
+		this.projectionCache = null;
 		this.cache[note.path] = {
 			path: note.path,
 			providerId: activeProvider.id,
@@ -240,6 +247,7 @@ export class SemanticIndex {
 		this.queryVectorCache.clear();
 		this.queryResultCache.clear();
 		this.sparseResultCache.clear();
+		this.projectionCache = null;
 		this.annIndex = null;
 		this.annPathById.clear();
 		this.lexicalIndexDirty = false;
@@ -390,6 +398,7 @@ export class SemanticIndex {
 		this.queryVectorCache.clear();
 		this.queryResultCache.clear();
 		this.sparseResultCache.clear();
+		this.projectionCache = null;
 		await this.rebuildApproximateIndex(provider.id);
 		await notifyProgress(onProgress, {
 			stage: "complete",
@@ -514,10 +523,38 @@ export class SemanticIndex {
 		return count;
 	}
 
+	getSemanticNeighborhoodPaths(sourcePath: string, limit: number): Set<string> {
+		const selected = new Set<string>();
+		const sourceEntry = this.searchableRecordByPath.get(sourcePath);
+		if (!sourceEntry) {
+			return selected;
+		}
+		selected.add(sourcePath);
+		const queryVector = sourceEntry.embedding;
+		const scored: Array<{ path: string; score: number }> = [];
+		for (const entry of this.searchableRecords) {
+			if (entry.record.path === sourcePath) {
+				continue;
+			}
+			const score = cosineSimilarity(queryVector, entry.embedding);
+			if (Number.isFinite(score)) {
+				scored.push({ path: entry.record.path, score });
+			}
+		}
+		scored.sort((left, right) => right.score - left.score);
+		for (let index = 0; index < Math.min(limit, scored.length); index += 1) {
+			const item = scored[index];
+			if (item) {
+				selected.add(item.path);
+			}
+		}
+		return selected;
+	}
+
 	async buildProjection(
 		dimensions: 2 | 3 = 2,
 		scope: "notes" | "concepts" = "notes",
-		options: { maxPoints?: number; region?: string } = {},
+		options: { maxPoints?: number; region?: string; forceRefresh?: boolean } = {},
 	): Promise<SemanticProjectionPoint[]> {
 		const provider = this.getActiveProvider();
 		if (provider.id === "local-fallback") return [];
@@ -534,6 +571,52 @@ export class SemanticIndex {
 		const modelId = provider.getModelId(this.settings);
 		const maxPoints = options.maxPoints && options.maxPoints > 0 ? options.maxPoints : undefined;
 		const regionFilter = options.region?.trim() || undefined;
+
+		if (scope === "notes" && !regionFilter) {
+			const cacheKey = `${providerId}::${modelId}::${dimensions}::${this.settings.semanticProjectionMetric}::${this.records.size}::${this.lastBuiltAt ?? 0}`;
+			if (!options.forceRefresh && this.projectionCache?.key === cacheKey) {
+				return sampleEvenly(this.projectionCache.points, maxPoints);
+			}
+			const allProjectable = [...this.records.values()]
+				.filter((record) =>
+					record.embedding
+					&& record.embedding.length > 0
+					&& record.providerId === providerId
+					&& record.modelId === modelId,
+				)
+				.sort((left, right) => left.path.localeCompare(right.path))
+				.map((record) => ({
+					id: record.path,
+					path: record.path,
+					title: record.title,
+					parentTitle: record.title,
+					kind: "note" as const,
+					tags: record.tags,
+					region: deriveRegion(record.path),
+					embedding: prepareProjectionVector(record.embedding as number[], this.settings.semanticProjectionMetric),
+				}));
+
+			if (allProjectable.length < 2) {
+				return [];
+			}
+
+			const vectors = allProjectable.map((item) => item.embedding);
+			let output: number[][];
+			if (vectors.length > 400) {
+				output = await fastTopKPca(vectors, dimensions);
+			} else {
+				const { PCA } = await import("ml-pca");
+				const pca = new PCA(vectors, {
+					center: true,
+					scale: false,
+				});
+				output = pca.predict(vectors, { nComponents: dimensions }).to2DArray();
+			}
+			const fullPoints = normalizeProjection(output, allProjectable);
+			this.projectionCache = { key: cacheKey, points: fullPoints };
+			return sampleEvenly(fullPoints, maxPoints);
+		}
+
 		const projectable = scope === "concepts"
 			? await this.buildConceptProjectionRecords(provider, providerId, modelId, maxPoints, regionFilter)
 			: sampleEvenly(

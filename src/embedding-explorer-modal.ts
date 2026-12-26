@@ -9,7 +9,11 @@ type ProjectionDimensions = 2 | 3;
 type ProjectionScope = "notes" | "concepts";
 type ColorMode = "semantic" | "location" | "none";
 
-const MAX_EXPLORER_POINTS = 1500;
+const DEFAULT_DISPLAY_LIMIT = 1500;
+const DISPLAY_LIMIT_STEP = 1500;
+const FAST_WEBGL_NODE_THRESHOLD = 2000;
+const ACTIVE_NEIGHBORHOOD_SIZE = 400;
+const ACTIVE_NEIGHBORHOOD_FILTER = "__active_neighborhood__";
 const MAX_VISIBLE_LABELS = 60;
 
 interface ExplorerNode extends NodeObject {
@@ -42,7 +46,13 @@ export class EmbeddingExplorerModal extends Modal {
 	private dimensions: ProjectionDimensions = 3;
 	private colorMode: ColorMode = "semantic";
 	private selectedRegion = "";
-	private totalProjectableCount = 0;
+	private displayLimit: number = DEFAULT_DISPLAY_LIMIT;
+	private totalFilteredCount = 0;
+	private allProjectedPoints: SemanticProjectionPoint[] = [];
+	private displayLimitControlEl: HTMLElement | null = null;
+	private displayLimitSelectEl: HTMLSelectElement | null = null;
+	private loadMoreButtonEl: HTMLButtonElement | null = null;
+	private fastWebGlMode = false;
 	private graphHostEl: HTMLElement | null = null;
 	private labelLayerEl: HTMLElement | null = null;
 	private projectionSettingsEl: HTMLDetailsElement | null = null;
@@ -57,6 +67,7 @@ export class EmbeddingExplorerModal extends Modal {
 	private renderFitTimeoutHandle: number | null = null;
 	private fitCloserTimeoutHandle: number | null = null;
 	private sharedSphereGeometry: THREE.SphereGeometry | null = null;
+	private lowPolySphereGeometry: THREE.SphereGeometry | null = null;
 	private materialByColor = new Map<string, THREE.MeshBasicMaterial>();
 	private loadingOverlayEl: HTMLElement | null = null;
 	private projectionRunId = 0;
@@ -103,15 +114,58 @@ export class EmbeddingExplorerModal extends Modal {
 			this.renderGraph();
 		});
 		const regions = this.semanticIndex.getProjectionRegions();
-		if (regions.length > 1) {
-			this.createSelectControl(toolbar, "Folder", this.selectedRegion, [
-				{ value: "", label: "All folders" },
-				...regions.map((region) => ({ value: region, label: region })),
-			], async (value) => {
-				this.selectedRegion = value;
-				await this.refreshProjection(false);
+		const activeFile = this.app.workspace.getActiveFile();
+		const filterOptions: Array<{ value: string; label: string }> = [
+			{ value: "", label: "All notes" },
+		];
+		if (activeFile) {
+			filterOptions.push({
+				value: ACTIVE_NEIGHBORHOOD_FILTER,
+				label: `Near ${truncateLabel(activeFile.basename, 18)} (${ACTIVE_NEIGHBORHOOD_SIZE})`,
 			});
 		}
+		for (const region of regions) {
+			filterOptions.push({ value: region, label: region });
+		}
+		if (filterOptions.length > 1) {
+			this.createSelectControl(toolbar, "View", this.selectedRegion, filterOptions, (value) => {
+				this.selectedRegion = value;
+				this.applyFilterAndRender();
+			});
+		}
+
+		const limitWrapper = toolbar.createDiv({ cls: "semantic-auto-linker-vault-control" });
+		limitWrapper.createEl("label", { text: "Display" });
+		const limitSelect = limitWrapper.createEl("select");
+		for (const option of [
+			{ value: "1500", label: "1,500" },
+			{ value: "3000", label: "3,000" },
+			{ value: "5000", label: "5,000" },
+			{ value: "0", label: "All" },
+		]) {
+			const optionEl = limitSelect.createEl("option", { text: option.label });
+			optionEl.value = option.value;
+			optionEl.selected = Number(option.value) === this.displayLimit;
+		}
+		limitSelect.onchange = () => {
+			this.displayLimit = Number(limitSelect.value);
+			this.applyFilterAndRender();
+		};
+		this.displayLimitControlEl = limitWrapper;
+		this.displayLimitSelectEl = limitSelect;
+
+		const loadMoreButton = toolbar.createEl("button", { text: `+${DISPLAY_LIMIT_STEP.toLocaleString()}` });
+		loadMoreButton.onclick = () => {
+			if (this.displayLimit <= 0) {
+				return;
+			}
+			const nextLimit = this.displayLimit + DISPLAY_LIMIT_STEP;
+			this.displayLimit = nextLimit >= this.totalFilteredCount ? 0 : nextLimit;
+			this.syncDisplayLimitControls();
+			this.applyFilterAndRender();
+		};
+		this.loadMoreButtonEl = loadMoreButton;
+		this.syncDisplayLimitControls();
 		const fitButton = toolbar.createEl("button", { text: "Fit view" });
 		fitButton.onclick = () => this.fitCloser(300);
 		const refreshButton = toolbar.createEl("button", { text: "Refresh projection" });
@@ -184,6 +238,10 @@ export class EmbeddingExplorerModal extends Modal {
 		this.graph = null;
 		this.disposeThreeResources();
 		this.labelPool = [];
+		this.allProjectedPoints = [];
+		this.displayLimitControlEl = null;
+		this.displayLimitSelectEl = null;
+		this.loadMoreButtonEl = null;
 		this.lastLabelCameraKey = "";
 		this.labelLayerEl = null;
 		this.loadingOverlayEl = null;
@@ -213,11 +271,11 @@ export class EmbeddingExplorerModal extends Modal {
 			.nodeColor((node: ExplorerNode) => node.color)
 			.nodeVal(4)
 			.nodeThreeObject((node: ExplorerNode) => this.createNodeObject(node))
-			.linkDirectionalParticles((link: ExplorerLink) => link.weight >= 0.72 ? 1 : 0)
+			.linkDirectionalParticles((link: ExplorerLink) => this.fastWebGlMode ? 0 : (link.weight >= 0.72 ? 1 : 0))
 			.linkDirectionalParticleWidth(0.8)
 			.linkDirectionalParticleSpeed(0.0025)
 			.linkColor(() => "rgba(141, 152, 164, 0.28)")
-			.linkWidth((link: ExplorerLink) => 0.4 + link.weight * 1.2)
+			.linkWidth((link: ExplorerLink) => this.fastWebGlMode ? 0 : (0.4 + link.weight * 1.2))
 			.linkOpacity(0.4)
 			.enableNodeDrag(false)
 			.cooldownTicks(0)
@@ -242,16 +300,15 @@ export class EmbeddingExplorerModal extends Modal {
 		const runId = ++this.projectionRunId;
 		this.setProjectionLoading(true, "Computing PCA projection...");
 		try {
-			this.totalProjectableCount = this.semanticIndex.getProjectableNoteCount(this.selectedRegion || undefined);
 			const points = await this.semanticIndex.buildProjection(this.dimensions, this.projectionScope, {
-				maxPoints: MAX_EXPLORER_POINTS,
-				region: this.selectedRegion || undefined,
+				maxPoints: this.projectionScope === "concepts" ? DEFAULT_DISPLAY_LIMIT : undefined,
+				forceRefresh: forceNotice,
 			});
 			if (runId !== this.projectionRunId) {
 				return;
 			}
-			this.points = points;
-			this.renderGraph();
+			this.allProjectedPoints = points;
+			this.applyFilterAndRender();
 			if (forceNotice) {
 				new Notice(`Updated ${this.projectionScope} PCA ${this.dimensions}D embedding view.`);
 			}
@@ -281,6 +338,49 @@ export class EmbeddingExplorerModal extends Modal {
 		this.loadingOverlayEl.createDiv({ text: message, cls: "semantic-auto-linker-loading-message" });
 	}
 
+	private applyFilterAndRender(): void {
+		let filtered = this.allProjectedPoints;
+		if (this.selectedRegion === ACTIVE_NEIGHBORHOOD_FILTER) {
+			const activeFile = this.app.workspace.getActiveFile();
+			if (activeFile) {
+				const allowed = this.semanticIndex.getSemanticNeighborhoodPaths(activeFile.path, ACTIVE_NEIGHBORHOOD_SIZE);
+				if (allowed.size > 0) {
+					filtered = filtered.filter((point) => allowed.has(point.path));
+				}
+			}
+		} else if (this.selectedRegion) {
+			filtered = filtered.filter((point) => point.region === this.selectedRegion);
+		}
+		this.totalFilteredCount = filtered.length;
+		this.points = this.displayLimit > 0 && filtered.length > this.displayLimit
+			? sampleEvenlyPoints(filtered, this.displayLimit)
+			: filtered;
+		this.fastWebGlMode = this.points.length > FAST_WEBGL_NODE_THRESHOLD;
+		this.syncDisplayLimitControls();
+		this.renderGraph();
+	}
+
+	private syncDisplayLimitControls(): void {
+		const needsLimit = this.totalFilteredCount > DEFAULT_DISPLAY_LIMIT;
+		if (this.displayLimitControlEl) {
+			this.displayLimitControlEl.setCssProps({ display: needsLimit ? "" : "none" });
+		}
+		if (this.displayLimitSelectEl) {
+			const targetValue = String(this.displayLimit);
+			const hasOption = Array.from(this.displayLimitSelectEl.options).some((opt) => opt.value === targetValue);
+			this.displayLimitSelectEl.value = hasOption ? targetValue : "0";
+		}
+		if (this.loadMoreButtonEl) {
+			const canExpand = needsLimit && this.displayLimit > 0 && this.displayLimit < this.totalFilteredCount;
+			this.loadMoreButtonEl.setCssProps({ display: canExpand ? "" : "none" });
+			if (canExpand) {
+				const remaining = this.totalFilteredCount - this.displayLimit;
+				const nextStep = Math.min(DISPLAY_LIMIT_STEP, remaining);
+				this.loadMoreButtonEl.setText(`+${nextStep.toLocaleString()}`);
+			}
+		}
+	}
+
 	private renderGraph(): void {
 		if (!this.graph || !this.graphHostEl || !this.summaryEl) {
 			return;
@@ -294,7 +394,8 @@ export class EmbeddingExplorerModal extends Modal {
 		}
 
 		const nodes = buildExplorerNodes(this.points, this.colorMode);
-		const links = buildNeighborLinks(this.points, 3);
+		const neighborCount = this.fastWebGlMode ? 2 : 3;
+		const links = buildNeighborLinks(this.points, neighborCount);
 		this.currentNodes = nodes;
 		this.lastLabelCameraKey = "";
 
@@ -304,13 +405,16 @@ export class EmbeddingExplorerModal extends Modal {
 			.numDimensions(this.dimensions)
 			.graphData({ nodes, links });
 
-		const sampledCopy = this.projectionScope === "notes" && this.totalProjectableCount > this.points.length
-			? `Showing ${this.points.length} of ${this.totalProjectableCount} notes (sampled for speed; pick a folder to focus).`
-			: `${this.points.length} ${this.projectionScope} projected with PCA in ${this.dimensions}D. Click a node to open the note.`;
+		const sampledCopy = this.totalFilteredCount > this.points.length
+			? `Showing ${this.points.length.toLocaleString()} of ${this.totalFilteredCount.toLocaleString()} ${this.projectionScope} in ${this.dimensions}D. Use Display or +${DISPLAY_LIMIT_STEP.toLocaleString()} to expand.`
+			: `${this.points.length.toLocaleString()} ${this.projectionScope} projected with PCA in ${this.dimensions}D. Click a node to open the note.`;
 		this.summaryEl.createDiv({
 			text: sampledCopy,
 			cls: "semantic-auto-linker-embedding-summary-main",
 		});
+		if (this.fastWebGlMode) {
+			this.summaryEl.createDiv({ text: "Fast WebGL mode active" });
+		}
 		this.summaryEl.createDiv({ text: `${links.length} neighborhood links` });
 		this.summaryEl.createDiv({
 			text:
@@ -491,25 +595,51 @@ export class EmbeddingExplorerModal extends Modal {
 	}
 
 	private createNodeObject(node: ExplorerNode): THREE.Object3D {
-		if (!this.sharedSphereGeometry) {
-			this.sharedSphereGeometry = new THREE.SphereGeometry(3.2, 16, 16);
+		let geometry: THREE.SphereGeometry;
+		if (this.fastWebGlMode) {
+			if (!this.lowPolySphereGeometry) {
+				this.lowPolySphereGeometry = new THREE.SphereGeometry(3.2, 6, 6);
+			}
+			geometry = this.lowPolySphereGeometry;
+		} else {
+			if (!this.sharedSphereGeometry) {
+				this.sharedSphereGeometry = new THREE.SphereGeometry(3.2, 16, 16);
+			}
+			geometry = this.sharedSphereGeometry;
 		}
 		let material = this.materialByColor.get(node.color);
 		if (!material) {
 			material = new THREE.MeshBasicMaterial({ color: node.color });
 			this.materialByColor.set(node.color, material);
 		}
-		return new THREE.Mesh(this.sharedSphereGeometry, material);
+		return new THREE.Mesh(geometry, material);
 	}
 
 	private disposeThreeResources(): void {
 		this.sharedSphereGeometry?.dispose();
 		this.sharedSphereGeometry = null;
+		this.lowPolySphereGeometry?.dispose();
+		this.lowPolySphereGeometry = null;
 		for (const material of this.materialByColor.values()) {
 			material.dispose();
 		}
 		this.materialByColor.clear();
 	}
+}
+
+function sampleEvenlyPoints(items: SemanticProjectionPoint[], maxCount: number): SemanticProjectionPoint[] {
+	if (items.length <= maxCount) {
+		return items;
+	}
+	const sampled: SemanticProjectionPoint[] = [];
+	const step = items.length / maxCount;
+	for (let index = 0; index < maxCount; index += 1) {
+		const item = items[Math.floor(index * step)];
+		if (item !== undefined) {
+			sampled.push(item);
+		}
+	}
+	return sampled;
 }
 
 function buildExplorerNodes(points: SemanticProjectionPoint[], colorMode: ColorMode): ExplorerNode[] {

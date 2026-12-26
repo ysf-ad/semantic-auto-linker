@@ -1,6 +1,6 @@
 {
 	"name": "semantic-auto-linker",
-	"version": "1.1.1",
+	"version": "1.1.2",
 	"description": "Safe and reviewable auto-linking for Obsidian",
 	"main": "main.js",
 	"type": "module",

@@ -356,13 +356,23 @@ test("large 9k-note vault hydrates lazily and projects 3D PCA + neighbor links w
 	assert.equal(index.getProjectionRegions().length, 6);
 
 	const pcaStart = performance.now();
-	const points = await index.buildProjection(3, "notes", { maxPoints: 1500 });
+	const allPoints = await index.buildProjection(3, "notes");
 	const pcaMs = performance.now() - pcaStart;
-	assert.equal(points.length, 1500);
-	assert.ok(pcaMs < 3000, `Expected 9k->1500 sampled 3D PCA < 3000ms, got ${pcaMs.toFixed(1)}ms`);
+	assert.equal(allPoints.length, noteCount);
+	assert.ok(pcaMs < 3000, `Expected full 9k 3D PCA < 3000ms, got ${pcaMs.toFixed(1)}ms`);
+
+	const cachedStart = performance.now();
+	const sampledPoints = await index.buildProjection(3, "notes", { maxPoints: 1500 });
+	const cachedMs = performance.now() - cachedStart;
+	assert.equal(sampledPoints.length, 1500);
+	assert.ok(cachedMs < 50, `Expected cached projection slice < 50ms, got ${cachedMs.toFixed(1)}ms`);
+
+	const neighborhood = index.getSemanticNeighborhoodPaths("Folder0/uuid-0.md", 400);
+	assert.equal(neighborhood.size, 401);
+	assert.ok(neighborhood.has("Folder0/uuid-0.md"));
 
 	const linkStart = performance.now();
-	const links = buildNeighborLinks(points, 3);
+	const links = buildNeighborLinks(sampledPoints, 3);
 	const linkMs = performance.now() - linkStart;
 	assert.ok(links.length > 0);
 	assert.ok(linkMs < 1000, `Expected 1500-point buildNeighborLinks < 1000ms, got ${linkMs.toFixed(1)}ms`);
