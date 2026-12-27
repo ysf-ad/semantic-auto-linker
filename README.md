@@ -8,12 +8,11 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License: MIT"></a>
 </p>
 
-**Safe, review-before-write auto-linking for Obsidian** — with 100% local AI semantic search, whole-vault graph previews, and a 3D embedding explorer built to stay fast on 9k–10k+ note vaults.
+**Semantic Auto-Linker runs locally and works offline after the initial model downloads.** The built-in models process your notes entirely on your device. No API key, account or cloud service is required.
 
-It focuses on three things:
-- **Safe inline & footer linking** with review before write and undo-safe editor transactions
-- **100% local semantic discovery** across notes and concepts (built-in Transformers.js + cross-encoder reranking, or Ollama)
-- **Vault-wide review with graph impact** before a single file is modified
+- Review inline and footer wiki-links before applying them and undo edits in the editor.
+- Find related notes and concepts with local semantic search and reranking.
+- Preview the impact on your vault’s graph and explore related notes in 3D.
 
 ## Best for
 
@@ -76,7 +75,7 @@ Keep a sidebar open for contextual link suggestions with confidence, source type
 
 ## Semantic mode
 
-Semantic mode is enabled by default and local-first.
+Semantic matching is enabled by default and uses the built-in local models.
 
 Long notes are indexed as overlapping passages so a relevant section can be found beyond the introduction. Keyword and vector retrieval are combined by rank, while semantic thresholds use vector similarity rather than inflated keyword scores. Weak or ambiguous inline matches are omitted.
 
@@ -104,8 +103,8 @@ Optional Ollama setup:
 ## Privacy and network behavior
 
 - The plugin is local/offline by default for deterministic linking.
-- The default built-in local model downloads model files from Hugging Face on first use, then runs on-device.
-- When semantic mode uses Ollama, the plugin sends note-derived text to the configured Ollama endpoint, which is typically `http://127.0.0.1:11434`.
+- The built-in embedding and reranking models download from Hugging Face on first use. Once both are cached, semantic matching works offline. Switching models or clearing the cache may require another download.
+- When semantic mode uses Ollama, the plugin sends note-derived text to the configured Ollama endpoint, which defaults to `http://127.0.0.1:11434`. If you choose a remote endpoint, that text leaves your device.
 - Auto-maintenance can rebuild the note index and semantic cache after vault changes if you enable it in settings.
 - No telemetry or analytics are included.
 - No cloud service is required.
