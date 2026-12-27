@@ -35,7 +35,9 @@ Semantic Auto-Linker previews how accepted suggestions reshape your vault graph 
 
 ## Explore your semantic note space
 
-![Semantic space explorer](assets/semantic-space-explorer.gif)
+![Embedding Explorer opens with 1,500 notes, switches to All and rotates the 10,000-note map](assets/semantic-space-explorer.gif)
+
+*Sped-up preview of the development build with synthetic data and simplified controls. Choose **Display** then **All** to see the full vault.*
 
 Obsidian's graph view shows the links you already made. Semantic Auto-Linker also shows the relationships your vault implies.
 
